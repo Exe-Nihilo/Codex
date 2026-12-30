@@ -15,8 +15,8 @@ use update::Release;
 
 const SITE: &str = "https://github.com/Exe-Nihilo/Grimoire";
 /// The public half of the key that signs releases, printed by `sign new`.
-/// Without one there are no updates.
-const KEY: &str = "";
+/// Only someone with the secret half can make an update that is accepted.
+const KEY: &str = "cbbb9a12a8fb7535948c70bd012d61c5e516c5e086fec77a133b096f8d12b0615688ca20a6a281230ae30f105d425ee33c0d78ec54dc16d0919eb4f033e2d68b";
 const DAY: Duration = Duration::from_secs(24 * 60 * 60);
 
 #[derive(Default)]
