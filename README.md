@@ -108,10 +108,15 @@ comments and lines Grimoire doesn't know stay. Connection strings in a project's
 
 ## Updates
 
-Once a day, when it starts, Grimoire looks for a newer release on GitHub and shows
-"Update to …" in the top bar. A click downloads it, checks its signature and puts it
-in place; what is open goes on, and the next start is the new version. Settings >
-Projects turns this off or looks at once. A Grimoire built from source is left alone.
+A banner says when there is a new version. "Update now" installs it while you go on,
+and "Restart" brings you to it. Settings > Updates checks at once, and turns off
+automatic checks.
+
+- A downloaded Grimoire looks for a newer release on GitHub once a day, when it
+  starts, and checks its signature.
+- One built with `cargo build --release` compares itself with its code every half
+  minute. Updating builds the code in `target/update` and replaces the program only
+  if that worked. The first time takes longest. It doesn't fetch from GitHub.
 
 To make a release:
 

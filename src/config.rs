@@ -37,7 +37,7 @@ pub struct Config {
     /// What Grimoire starts with: "projects" or "last project".
     pub start: String,
     pub reopen_files: bool,
-    /// Looks for a new version once a day, at the start.
+    /// Looks for new versions by itself.
     pub updates: bool,
     pub ask_running: bool,
     pub line_numbers: bool,

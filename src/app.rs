@@ -99,6 +99,8 @@ pub enum Cmd {
     Problems,
     RestartIntel,
     Updates,
+    Update,
+    Restart,
     Show(Side),
     PickTask,
     Build,
@@ -209,7 +211,7 @@ pub const MENUS: &[(&str, &[Entry])] = &[
             ("Run query", "Ctrl+Enter", Cmd::RunQuery),
         ],
     ),
-    ("Tools", &[("All commands…", "Ctrl+Shift+P", Cmd::Commands), ("Switch branch…", "", Cmd::PickBranch), ("Restart code intelligence", "", Cmd::RestartIntel), ("Look for updates", "", Cmd::Updates)]),
+    ("Tools", &[("All commands…", "Ctrl+Shift+P", Cmd::Commands), ("Switch branch…", "", Cmd::PickBranch), ("Restart code intelligence", "", Cmd::RestartIntel), ("Check for updates", "", Cmd::Updates)]),
 ];
 
 struct Palette {
@@ -744,7 +746,15 @@ impl App {
                     self.toggle_point(l);
                 }
             }
-            Cmd::Updates => self.look_for_updates(true),
+            Cmd::Updates => {
+                // The answer is shown there.
+                if self.options.is_none() {
+                    self.open_options(Page::Updates);
+                }
+                self.look_for_updates();
+            }
+            Cmd::Update => self.install_update(),
+            Cmd::Restart => self.restart(),
             Cmd::ClearPoints => self.clear_points(),
             Cmd::DebugPanel => self.bottom = Some(Bottom::Debug),
             Cmd::Stop => self.stop_job(),
@@ -874,6 +884,7 @@ impl App {
         self.follow_place();
         if self.disk_check.elapsed() > Duration::from_secs(1) {
             self.disk_check = Instant::now();
+            self.follow_updates();
             for d in &mut self.docs {
                 d.check_disk();
             }
@@ -1493,8 +1504,11 @@ impl App {
                 if c == 2 || self.save_all() {
                     self.quit = true;
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                } else {
+                    self.updates.restart = false;
                 }
             }
+            (Some(0), Ask::Quit | Ask::Running) => self.updates.restart = false,
             (Some(1), Ask::Overwrite(id)) => {
                 self.save(id, true);
             }
@@ -1518,6 +1532,9 @@ impl Drop for App {
             runner::stop(pid);
         }
         self.leave_debugged();
+        if self.updates.restart {
+            self.start_again();
+        }
     }
 }
 
@@ -1608,6 +1625,7 @@ impl eframe::App for App {
         ui.painter().rect_filled(ui.max_rect(), 0.0, t.window());
         let clear = Frame::new();
         Panel::top("bar").exact_size(HEADER).frame(clear.inner_margin(Margin { left: 8, ..Margin::ZERO })).show_separator_line(false).show(ui, |ui| self.header(ui, &t));
+        self.update_banner(ui, &t);
         if self.at_home {
             self.term_focused = false;
             egui::CentralPanel::default().frame(home::page()).show(ui, |ui| {
