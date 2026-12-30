@@ -152,7 +152,7 @@ impl App {
         let n = self.changes.status.changes.len();
         ui.horizontal(|ui| {
             let mut all = self.changes.skipped.is_empty();
-            if ui.checkbox(&mut all, format!("{n} changed files")).changed() {
+            if crate::theme::plain(ui).checkbox(&mut all, format!("{n} changed files")).changed() {
                 self.changes.skipped = if all { HashSet::new() } else { self.changes.status.changes.iter().map(|c| c.path.clone()).collect() };
             }
             if let Some(b) = self.changes.busy {
@@ -167,7 +167,7 @@ impl App {
             for c in &self.changes.status.changes[range] {
                 ui.horizontal(|ui| {
                     let mut on = !self.changes.skipped.contains(&c.path);
-                    if ui.checkbox(&mut on, "").changed() {
+                    if crate::theme::plain(ui).checkbox(&mut on, "").changed() {
                         toggle = Some(c.path.clone());
                     }
                     let color = match c.kind {

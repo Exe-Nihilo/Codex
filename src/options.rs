@@ -156,7 +156,7 @@ impl Form<'_> {
     fn number(&mut self, ui: &mut Ui, title: &str, note: &str, value: &mut f32, range: std::ops::RangeInclusive<f32>) {
         self.row(ui, title, note, |_, ui| {
             ui.spacing_mut().slider_width = (ui.available_width() - 70.0).clamp(40.0, 180.0);
-            ui.add(Slider::new(value, range).step_by(1.0).custom_formatter(|n, _| ((n * 10.0).round() / 10.0).to_string()));
+            crate::theme::plain(ui).add(Slider::new(value, range).step_by(1.0).custom_formatter(|n, _| ((n * 10.0).round() / 10.0).to_string()));
         });
     }
 }

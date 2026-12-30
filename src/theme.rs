@@ -232,9 +232,14 @@ impl Theme {
                 s.bg_stroke = Stroke::NONE;
             }
         }
+        // Scroll bars take this fill. So do checkboxes and sliders: see `plain`.
+        let w = &mut v.widgets;
+        for s in [&mut w.inactive, &mut w.hovered, &mut w.active] {
+            s.bg_fill = self.accent;
+        }
         ctx.all_styles_mut(|s| {
             s.visuals = v.clone();
-            s.spacing.scroll = egui::style::ScrollStyle { bar_width: 8.0, floating_width: 4.0, floating_allocated_width: 6.0, dormant_handle_opacity: 0.35, ..egui::style::ScrollStyle::floating() };
+            s.spacing.scroll = egui::style::ScrollStyle { bar_width: 8.0, floating_width: 4.0, floating_allocated_width: 6.0, foreground_color: false, dormant_handle_opacity: 0.35, active_handle_opacity: 0.35, interact_handle_opacity: 0.75, ..egui::style::ScrollStyle::floating() };
 
             s.animation_time = 0.08;
             s.interaction.selectable_labels = false;
@@ -273,6 +278,16 @@ impl Live {
         }
         changed
     }
+}
+
+/// For checkboxes, sliders and color buttons: gives them back the fill of other
+/// fields, as `Theme::apply` has the one they use in the color of scroll bars.
+pub fn plain(ui: &mut egui::Ui) -> &mut egui::Ui {
+    let w = &mut ui.visuals_mut().widgets;
+    for s in [&mut w.inactive, &mut w.hovered, &mut w.active] {
+        s.bg_fill = s.weak_bg_fill;
+    }
+    ui
 }
 
 #[cfg(test)]

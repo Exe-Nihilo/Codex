@@ -838,7 +838,7 @@ fn form(ui: &mut Ui, t: &Theme, c: &mut Config, id: usize) {
     let mut v = run::split(&c.args);
     if c.program == "dotnet" && v.first().is_some_and(|a| a == "run" || a == "watch") {
         let mut watch = v[0] == "watch";
-        if ui.checkbox(&mut watch, "Reload when files change (dotnet watch)").changed() {
+        if crate::theme::plain(ui).checkbox(&mut watch, "Reload when files change (dotnet watch)").changed() {
             if watch {
                 v.splice(0..1, ["watch", "--non-interactive", "run"].map(str::to_owned));
             } else {
@@ -853,5 +853,5 @@ fn form(ui: &mut Ui, t: &Theme, c: &mut Config, id: usize) {
     field(ui, "Run this first", &mut c.before, "a build command, for example", 1);
     field(ui, "Open in the browser once it listens", &mut c.url, "https://localhost:5001", 1);
     field(ui, "Environment, one NAME=value per line", &mut c.env, "ASPNETCORE_ENVIRONMENT=Development", 3);
-    ui.checkbox(&mut c.keep, "A program of its own: it stays open when Grimoire closes, and shows no output here");
+    crate::theme::plain(ui).checkbox(&mut c.keep, "A program of its own: it stays open when Grimoire closes, and shows no output here");
 }
