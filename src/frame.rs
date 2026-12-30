@@ -30,6 +30,8 @@ pub struct EditRuns {
 pub const HEADER: f32 = 40.0;
 
 /// Close, maximise and minimise, from right to left. Returns where maximise is.
+/// Maximised they fill the corner of the screen, so the mouse can't miss them; in
+/// a window they are as small as the other buttons of the header.
 fn window_buttons(ui: &mut Ui, t: &Theme, all: egui::Rect) -> egui::Rect {
     if !cfg!(windows) {
         return egui::Rect::NOTHING;
@@ -37,12 +39,16 @@ fn window_buttons(ui: &mut Ui, t: &Theme, all: egui::Rect) -> egui::Rect {
     ui.spacing_mut().item_spacing.x = 0.0;
     let zoomed = ui.input(|i| i.viewport().maximized == Some(true));
     let mut place = egui::Rect::NOTHING;
+    if !zoomed {
+        ui.add_space(6.0);
+    }
     for (n, c, name) in [(0, '\u{E8BB}', "Close"), (1, if zoomed { '\u{E923}' } else { '\u{E922}' }, "Maximize"), (2, '\u{E921}', "Minimize")] {
-        let (r, resp) = ui.allocate_exact_size(vec2(46.0, all.height()), Sense::click());
+        let (r, resp) = ui.allocate_exact_size(vec2(if zoomed { 46.0 } else { 30.0 }, all.height()), Sense::click());
         let r = r.with_min_y(all.min.y).with_max_y(all.max.y);
         let hot = resp.hovered() || (n == 1 && crate::sys::on_maximise());
         if hot {
-            ui.painter().rect_filled(r, 0.0, if n == 0 { t.red() } else { t.hover() });
+            let (seen, round) = if zoomed { (r, 0.0.into()) } else { (egui::Rect::from_center_size(r.center(), vec2(28.0, 26.0)), t.small_radius()) };
+            ui.painter().rect_filled(seen, round, if n == 0 { t.red() } else { t.hover() });
         }
         look::icon(ui.painter(), r.center(), 10.0, if hot && n == 0 { t.bg } else { t.fg }, Icon::Glyph(c));
         resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, name));
