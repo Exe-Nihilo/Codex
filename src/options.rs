@@ -3,21 +3,21 @@
 use crate::{
     app::{App, Cmd, MENUS, Msg, choice_button},
     config::{self, Config},
-    home::Naming,
-    keys,
+    gallery, keys,
     look::{self, Icon, icon_button},
     plugins::{self, Plugin},
+
     theme::Theme,
 };
 use eframe::egui::{self, Align, Event, Key, Layout, Modifiers, Popup, Rect, RichText, ScrollArea, Sense, Slider, Stroke, TextEdit, Ui, pos2, vec2};
-use std::path::PathBuf;
+use std::{path::PathBuf, sync::mpsc::Sender};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Page {
     Projects,
     Look,
     Editor,
-    Code,
+
     Keys,
     Build,
     Data,
@@ -26,11 +26,11 @@ pub enum Page {
 }
 
 impl Page {
-    pub const ALL: [(Self, &str, Icon); 9] = [
+    pub const ALL: [(Self, &str, Icon); 8] = [
         (Self::Projects, "Projects", look::HOME),
         (Self::Look, "Appearance", look::THEME),
         (Self::Editor, "Editor", Icon::Glyph('\u{E70F}')),
-        (Self::Code, "Code help", Icon::Glyph('\u{E943}')),
+
         (Self::Keys, "Shortcuts", Icon::Glyph('\u{E765}')),
         (Self::Build, "Build and terminal", look::BUILD),
         (Self::Data, "Databases", Icon::Database),
@@ -42,28 +42,36 @@ impl Page {
 pub struct Options {
     pub page: Page,
     pub query: String,
-    draft: Config,
-    note: (String, bool),
+    pub draft: Config,
+    pub note: (String, bool),
     /// The command whose new shortcut is being pressed.
     listening: Option<String>,
     database: (String, String),
-    plugins: Vec<Plugin>,
+    pub plugins: Vec<Plugin>,
+    /// The one that is looked at.
+    pub plugin: Option<gallery::Open>,
+    /// What the list of plugins is searched for.
+    pub find: String,
+    /// No space for the list and a plugin beside each other.
+    pub narrow: bool,
+    /// Something behind this window wants to be seen.
+    pub done: bool,
     themes: Vec<String>,
 }
 
 /// Draws rows, and only those that match what was searched for.
-struct Form<'a> {
-    t: &'a Theme,
-    query: String,
+pub struct Form<'a> {
+    pub t: &'a Theme,
+    pub query: String,
     /// The page's name, shown above its first row in a search.
-    head: Option<&'static str>,
-    rows: usize,
+    pub head: Option<&'static str>,
+    pub rows: usize,
     /// A text field has the keyboard, so what is in it isn't finished.
     typing: bool,
 }
 
 impl Form<'_> {
-    fn fits(&self, text: &str) -> bool {
+    pub fn fits(&self, text: &str) -> bool {
         let text = text.to_lowercase();
         self.query.split_whitespace().all(|w| text.contains(w))
     }
@@ -100,18 +108,18 @@ impl Form<'_> {
         Some(r.inner)
     }
 
-    fn title(&self, ui: &mut Ui, text: &str) {
+    pub fn title(&self, ui: &mut Ui, text: &str) {
         ui.add_space(if self.rows > 1 { 10.0 } else { 0.0 });
         ui.label(RichText::new(text).strong().color(self.t.accent2));
         ui.add_space(6.0);
     }
 
-    fn switch(&mut self, ui: &mut Ui, title: &str, note: &str, on: &mut bool) {
+    pub fn switch(&mut self, ui: &mut Ui, title: &str, note: &str, on: &mut bool) {
         let t = self.t;
         self.row(ui, title, note, |_, ui| switch(ui, t, title, on));
     }
 
-    fn choice(&mut self, ui: &mut Ui, title: &str, note: &str, value: &mut String, all: &[(&str, &str)]) {
+    pub fn choice(&mut self, ui: &mut Ui, title: &str, note: &str, value: &mut String, all: &[(&str, &str)]) {
         let t = self.t;
         self.row(ui, title, note, |_, ui| {
             let now = all.iter().find(|a| a.0 == *value).map_or(value.as_str(), |a| a.1).to_owned();
@@ -130,7 +138,7 @@ impl Form<'_> {
     }
 
     /// A line of text. `browse` is asked when the button for a file is pressed.
-    fn text(&mut self, ui: &mut Ui, title: &str, note: &str, value: &mut String, hint: &str, browse: Option<&mut dyn FnMut()>) {
+    pub fn text(&mut self, ui: &mut Ui, title: &str, note: &str, value: &mut String, hint: &str, browse: Option<&mut dyn FnMut()>) {
         let t = self.t;
         self.row(ui, title, note, |f, ui| {
             let mut wide = f32::min(340.0, ui.available_width());
@@ -189,6 +197,18 @@ fn caps(ui: &mut Ui, t: &Theme, text: &str, listening: bool) -> bool {
     resp.on_hover_text("Click to change").clicked()
 }
 
+/// Lets people pick a file for the setting of this name.
+pub fn picker(tx: &Sender<Msg>, ctx: &egui::Context, what: &str) -> impl FnMut() + use<> {
+    let (tx, ctx, what) = (tx.clone(), ctx.clone(), what.to_owned());
+    move || {
+        let (tx, ctx, what) = (tx.clone(), ctx.clone(), what.clone());
+        std::thread::spawn(move || {
+            let _ = tx.send(Msg::PickedFile(what, crate::sys::pick_file()));
+            ctx.request_repaint();
+        });
+    }
+}
+
 /// How a command is called in the settings file.
 pub fn id(label: &str) -> &str {
     label.trim_end_matches('…')
@@ -198,7 +218,7 @@ impl App {
     pub fn open_options(&mut self, page: Page) {
         // Another window may have changed something a moment ago.
         self.reload_config();
-        self.options = Some(Options { page, query: String::new(), draft: self.cfg.clone(), note: Default::default(), listening: None, database: Default::default(), plugins: plugins::all(), themes: self.theme_root.list() });
+        self.options = Some(Options { page, query: String::new(), draft: self.cfg.clone(), note: Default::default(), listening: None, database: Default::default(), plugins: plugins::all(&self.cfg.plugin_settings), plugin: None, find: String::new(), narrow: false, done: false, themes: self.theme_root.list() });
     }
 
     /// Follows the file: other windows write it, and people do.
@@ -220,12 +240,10 @@ impl App {
         if old.interface_size != c.interface_size {
             self.live.theme.apply(&self.ctx, c.interface_size);
         }
-        let tools = |c: &Config| (c.clangd.clone(), c.csharp_ls.clone(), c.rust_analyzer.clone(), c.cpp, c.csharp, c.rust);
-        let (tools, data, builds, plugins) = (tools(&old) != tools(c), old.databases != c.databases, old.unreal_configuration != c.unreal_configuration, old.plugins != c.plugins);
+        let tools = |c: &Config| (c.no_help.clone(), c.programs.clone());
+        let (tools, data, builds, plugins) = (tools(&old) != tools(c), old.databases != c.databases, old.unreal_configuration != c.unreal_configuration, (&old.plugins, &old.plugin_settings) != (&c.plugins, &c.plugin_settings));
         if tools {
             self.run(Cmd::RestartIntel);
-            self.intel.diags.clear();
-            self.docs.iter_mut().for_each(|d| d.diags.clear());
         }
         if data {
             self.load_connections();
@@ -280,12 +298,16 @@ impl App {
             }
         }
         let mut close = !busy && !Popup::is_any_open(ctx) && o.listening.is_none() && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
+        // Back to the other plugins first.
+        if close && o.narrow && o.page == Page::Plugins && o.query.trim().is_empty() && o.plugin.take().is_some() {
+            close = false;
+        }
         let mut act: Option<Cmd> = None;
         let mut typing = false;
         let screen = ctx.content_rect().size();
         let r = egui::Modal::new(egui::Id::unique("options")).frame(t.popup_frame(Stroke::new(t.shared.border, t.border()), t.radius(), 14)).show(ctx, |ui| {
-            ui.set_width((screen.x - 60.0).min(940.0));
-            let height = (screen.y - 150.0).clamp(180.0, 560.0);
+            ui.set_width((screen.x - 60.0).min(1180.0));
+            let height = (screen.y - 150.0).clamp(180.0, 620.0);
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Settings").strong().size(self.cfg.interface_size + 2.0));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -304,7 +326,7 @@ impl App {
                         let on = o.page == p && o.query.trim().is_empty();
                         let r = look::line(ui, t, Some((i, if on { t.accent } else { t.muted() })), if side < 100.0 { "" } else { name }, "", on);
                         if (if side < 100.0 { r.on_hover_text(name) } else { r }).clicked() {
-                            (o.page, o.listening) = (p, None);
+                            (o.page, o.listening, o.plugin) = (p, None, None);
                             o.query.clear();
                             o.note.0.clear();
                         }
@@ -316,7 +338,13 @@ impl App {
                     let q = o.query.trim().to_lowercase();
                     let mut f = Form { t, query: q.clone(), head: None, rows: 0, typing: false };
                     let page = if q.is_empty() { Some(o.page) } else { None };
+                    // It scrolls its list and what is beside it by itself.
+                    if page == Some(Page::Plugins) {
+                        return self.plugins_page(ui, &mut f, &mut o, &mut act);
+                    }
                     ScrollArea::vertical().id_salt(("options", page.map(|p| p as u8))).auto_shrink(false).show(ui, |ui| {
+                        // What a row is for stays close to its name.
+                        ui.set_max_width(ui.available_width().min(760.0));
                         for (p, name, _) in Page::ALL.into_iter().filter(|p| page.is_none_or(|o| o == p.0)) {
                             f.head = page.is_none().then_some(name);
                             self.options_page(ui, &mut f, &mut o, p, &mut act);
@@ -340,6 +368,7 @@ impl App {
             });
         });
         close |= !busy && !Popup::is_any_open(ctx) && r.backdrop_response.clicked();
+        close |= std::mem::take(&mut o.done);
         // Not while a slider moves or a path is being typed.
         if o.draft != self.cfg && (close || (!typing && !ctx.input(|i| i.pointer.any_down()))) {
             if let Err(e) = self.set_config(o.draft.clone()) {
@@ -366,9 +395,8 @@ impl App {
         let p = path.to_string_lossy().into_owned();
         match what {
             "font" => o.draft.font = p,
-            "clangd" => o.draft.clangd = p,
-            "csharp-ls" => o.draft.csharp_ls = p,
-            "rust-analyzer" => o.draft.rust_analyzer = p,
+
+
             "shell" => o.draft.shell = p,
             "database" => {
                 if o.database.0.is_empty() {
@@ -376,7 +404,11 @@ impl App {
                 }
                 o.database.1 = p;
             }
-            _ => {}
+            // A plugin's own setting, or its server.
+            name => match name.strip_prefix("set ") {
+                Some(key) => _ = o.draft.plugin_settings.insert(key.to_owned(), p),
+                None => _ = o.draft.programs.insert(name.to_owned(), p),
+            },
         }
     }
 
@@ -405,16 +437,7 @@ impl App {
     fn options_page(&mut self, ui: &mut Ui, f: &mut Form, o: &mut Options, page: Page, act: &mut Option<Cmd>) {
         let t = f.t;
         let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
-        let pick = |what: &'static str| {
-            let (tx, ctx) = (tx.clone(), ctx.clone());
-            move || {
-                let (tx, ctx) = (tx.clone(), ctx.clone());
-                std::thread::spawn(move || {
-                    let _ = tx.send(Msg::PickedFile(what, crate::sys::pick_file()));
-                    ctx.request_repaint();
-                });
-            }
-        };
+        let pick = |what: &str| picker(&tx, &ctx, what);
         let c = &mut o.draft;
         match page {
             Page::Projects => {
@@ -436,6 +459,8 @@ impl App {
                 f.text(ui, "Font", "A .ttf file. Empty: Cascadia Code", &mut c.font, "Cascadia Code", Some(&mut pick("font")));
             }
             Page::Editor => {
+                f.switch(ui, "Suggest while typing", "Otherwise only with the shortcut for \"Complete\"", &mut c.auto_complete);
+                f.switch(ui, "Explain what is under the mouse", "", &mut c.hover_info);
                 f.switch(ui, "Line numbers", "", &mut c.line_numbers);
                 f.switch(ui, "Highlight the current line", "", &mut c.current_line);
                 f.switch(ui, "Indentation guides", "Thin lines that show which block a line belongs to", &mut c.indent_guides);
@@ -447,16 +472,7 @@ impl App {
                 f.switch(ui, "Remove spaces at the end of lines when saving", "Except in Markdown, where they mean something", &mut c.trim_spaces);
                 f.switch(ui, "End files with a new line when saving", "", &mut c.final_newline);
             }
-            Page::Code => {
-                f.switch(ui, "Suggest while typing", "Otherwise only with the shortcut for \"Complete\"", &mut c.auto_complete);
-                f.switch(ui, "Explain what is under the mouse", "", &mut c.hover_info);
-                f.switch(ui, "C++", "Suggestions, errors, definitions and usages, through clangd", &mut c.cpp);
-                f.text(ui, "clangd", "The program behind it", &mut c.clangd, "clangd.exe", Some(&mut pick("clangd")));
-                f.switch(ui, "C#", "The same through csharp-ls, for .NET solutions", &mut c.csharp);
-                f.text(ui, "csharp-ls", "The program behind it", &mut c.csharp_ls, "csharp-ls.exe", Some(&mut pick("csharp-ls")));
-                f.switch(ui, "Rust", "The same through rust-analyzer, for Cargo projects", &mut c.rust);
-                f.text(ui, "rust-analyzer", "Comes with \"rustup component add rust-analyzer\"", &mut c.rust_analyzer, "rust-analyzer.exe", Some(&mut pick("rust-analyzer")));
-            }
+
             Page::Build => {
                 f.choice(ui, "Unreal configuration", "What \"Build\" makes of an Unreal project", &mut c.unreal_configuration, &["DebugGame", "Development", "Debug", "Test", "Shipping"].map(|n| (n, n)));
                 f.choice(ui, "Terminal", "For new terminals", &mut c.shell, &[("powershell.exe", "Windows PowerShell"), ("pwsh.exe", "PowerShell 7"), ("cmd.exe", "Command prompt"), ("wsl.exe", "Linux (WSL)")]);
@@ -541,63 +557,6 @@ impl App {
         }
         if let Some((name, keys)) = set {
             self.give_keys(o, &name, &keys);
-        }
-    }
-
-    fn plugins_page(&mut self, ui: &mut Ui, f: &mut Form, o: &mut Options, act: &mut Option<Cmd>) {
-        let t = f.t;
-        if f.query.is_empty() {
-            ui.horizontal(|ui| {
-                if ui.button("New plugin…").clicked() {
-                    self.naming = Some((Naming::Plugin, String::new()));
-                }
-                if ui.button("Open the folder").clicked() {
-                    let _ = std::fs::create_dir_all(plugins::dir());
-                    self.show_in_folder(&plugins::dir());
-                }
-                if ui.button("Look again").on_hover_text("After changing a plugin").clicked() {
-                    o.plugins = plugins::all();
-                    self.load_plugins();
-                }
-            });
-            ui.add_space(6.0);
-            ui.add(egui::Label::new(RichText::new("A plugin is a folder with a small text file. It adds commands, steps after saving, snippets or colours. One that runs programs can do whatever those can, so switch on only what you know.").small().color(t.muted())).wrap());
-            ui.add_space(12.0);
-        }
-        for p in &o.plugins {
-            let mut on = o.draft.plugins.contains(&p.id);
-            let what = [p.about.as_str(), &p.summary()].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join("\n");
-            let note = if p.problem.is_empty() { what } else { format!("Can't be used: {}", p.problem) };
-            f.row(ui, &p.name, &note, |_, ui| {
-                if (p.problem.is_empty() || on) && switch(ui, t, &p.name, &mut on) {
-                    o.draft.plugins.retain(|i| *i != p.id);
-                    if on {
-                        o.draft.plugins.push(p.id.clone());
-                    }
-                }
-                if icon_button(ui, t, Icon::Glyph('\u{E70F}'), "Edit its file", false, None).clicked() {
-                    *act = Some(Cmd::File(plugins::dir().join(&p.id).join("plugin.json")));
-                }
-            });
-        }
-        let mut added = false;
-        let new: Vec<_> = plugins::EXAMPLES.iter().filter(|e| !o.plugins.iter().any(|p| p.id == e.0)).collect();
-        if !new.is_empty() && f.query.is_empty() {
-            f.title(ui, "Ready to add");
-        }
-        for (id, name, about, text) in new {
-            if f.row(ui, name, about, |_, ui| ui.button("Add").clicked()) == Some(true) {
-                match plugins::make(id, text) {
-                    Ok(_) => {
-                        o.draft.plugins.push((*id).to_owned());
-                        added = true;
-                    }
-                    Err(e) => o.note = (e, true),
-                }
-            }
-        }
-        if added {
-            o.plugins = plugins::all();
         }
     }
 }

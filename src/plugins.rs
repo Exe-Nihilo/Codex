@@ -1,15 +1,17 @@
 //! Plugins: a folder with a `plugin.json` in `~/.config/grimoire/plugins`. One
-//! can add commands that run a program, programs to run after saving, snippets
-//! and colours for more kinds of files. It holds no code of its own, and does
-//! nothing until it is switched on in the settings.
+//! can add commands that run a program, programs to run after saving, snippets,
+//! and languages with their server and their projects. It holds no code of its
+//! own, and does nothing until it is switched on in the settings. A few come
+//! with Grimoire, written the same way. Those are on until switched off.
 
 use crate::{
     app::{App, Msg},
     config,
     doc::Doc,
     json::Json,
+    language::{self, Language, Project, Server},
     project::{Task, command},
-    syntax::{self, Lang},
+    syntax::Lang,
 };
 use std::{
     fs,
@@ -17,6 +19,7 @@ use std::{
     ops::Range,
     path::{Path, PathBuf},
     process::Stdio,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -59,6 +62,85 @@ pub struct Snippet {
     pub files: Vec<String>,
 }
 
+/// How a setting is asked for.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Ask {
+    Switch,
+    Text,
+    File,
+    /// (value, name)
+    Choice(Vec<(String, String)>),
+}
+
+/// Something that a plugin lets people choose. `{set.key}` in its file stands
+/// for the answer.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Setting {
+    pub key: String,
+    pub name: String,
+    pub about: String,
+    pub ask: Ask,
+    /// A switch says "true" or "false".
+    pub usual: String,
+}
+
+impl Setting {
+    fn read(j: &Json) -> Result<Vec<Self>, String> {
+        let mut v = vec![];
+        for s in j.get("settings").arr() {
+            let (key, name) = (text(s, "key"), text(s, "name"));
+            if key.is_empty() || name.is_empty() || key.contains(['.', '{', '}', ' ']) {
+                return Err("A setting needs a \"name\", and a \"key\" of one word".into());
+            }
+            let ask = match text(s, "type").as_str() {
+                "switch" => Ask::Switch,
+                "text" => Ask::Text,
+                "file" => Ask::File,
+                "choice" => Ask::Choice(s.get("choices").arr().iter().map(|c| c.str().map_or_else(|| (text(c, "value"), text(c, "name")), |c| (c.to_owned(), c.to_owned()))).collect()),
+                other => return Err(format!("A setting can't be a \"{other}\", only a switch, text, file or choice")),
+            };
+            let given = s.get("default");
+            let usual = match &ask {
+                Ask::Switch => given.bool().unwrap_or(false).to_string(),
+                Ask::Choice(all) => {
+                    let first = all.first().ok_or_else(|| format!("\"{name}\" has no \"choices\""))?;
+                    given.str().unwrap_or(&first.0).to_owned()
+                }
+                _ => given.str().unwrap_or("").to_owned(),
+            };
+            v.push(Self { key, name, about: text(s, "about"), ask, usual });
+        }
+        Ok(v)
+    }
+}
+
+/// Puts the answers where a plugin's file asks for them. A switch on its own
+/// stays a switch in the options of a server. Arguments that end up empty go.
+fn answer(j: &mut Json, v: &[(&str, String)], switches: bool) {
+    match j {
+        Json::Str(s) => match v.iter().find(|a| a.0 == s) {
+            Some((_, a)) if switches && (a == "true" || a == "false") => *j = (a == "true").into(),
+            _ => *s = fill(s, v),
+        },
+        Json::Arr(all) => {
+            all.retain(|x| !v.iter().any(|a| a.1.is_empty() && x.str() == Some(a.0)));
+            all.iter_mut().for_each(|x| answer(x, v, switches));
+        }
+        Json::Obj(all) => all.iter_mut().filter(|x| x.0 != "settings").for_each(|x| answer(&mut x.1, v, switches || x.0 == "options")),
+        _ => {}
+    }
+}
+
+/// A setting that is asked for but not there.
+fn unanswered(j: &Json) -> Option<String> {
+    match j {
+        Json::Str(s) => s.split_once("{set.").map(|s| s.1.split('}').next().unwrap_or("").to_owned()),
+        Json::Arr(all) => all.iter().find_map(unanswered),
+        Json::Obj(all) => all.iter().filter(|x| x.0 != "settings").find_map(|x| unanswered(&x.1)),
+        _ => None,
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Plugin {
     /// The name of its folder.
@@ -68,13 +150,42 @@ pub struct Plugin {
     pub commands: Vec<Command>,
     pub on_save: Vec<Command>,
     pub snippets: Vec<Snippet>,
-    pub languages: Vec<(String, Lang)>,
+    pub languages: Vec<Language>,
+    pub settings: Vec<Setting>,
+    pub server: Option<Server>,
+    pub project: Option<Project>,
+    /// Comes with Grimoire.
+    pub built_in: bool,
     /// Why it can't be used.
     pub problem: String,
 }
 
+/// The tag of a plugin that brings one.
+pub const LANGUAGE: &str = "Language";
+
+/// Those that come with Grimoire: (id, file).
+pub const BUILT_IN: [(&str, &str); 3] = [("cpp", include_str!("../plugins/cpp/plugin.json")), ("csharp", include_str!("../plugins/csharp/plugin.json")), ("rust", include_str!("../plugins/rust/plugin.json"))];
+
+pub fn built_in(answers: &Answers) -> Vec<Plugin> {
+    BUILT_IN.iter().map(|(id, text)| Plugin { built_in: true, ..Plugin::parse(id, text, answers) }).collect()
+}
+
+/// What people chose, as "plugin.key".
+pub type Answers = std::collections::BTreeMap<String, String>;
+
 pub fn dir() -> PathBuf {
     config::dir().join("plugins")
+}
+
+pub fn text(j: &Json, k: &str) -> String {
+    j.get(k).str().unwrap_or("").trim().to_owned()
+}
+pub fn list(j: &Json, k: &str) -> Vec<String> {
+    j.get(k).arr().iter().filter_map(|v| v.str()).map(str::to_owned).collect()
+}
+/// The endings something is for, without `*.`.
+pub fn endings(j: &Json) -> Vec<String> {
+    list(j, "files").iter().map(|f| f.trim_start_matches(['*', '.']).to_owned()).collect()
 }
 
 fn fits(files: &[String], path: Option<&Path>) -> bool {
@@ -82,10 +193,24 @@ fn fits(files: &[String], path: Option<&Path>) -> bool {
 }
 
 impl Plugin {
-    fn read(id: &str, j: &Json) -> Self {
-        let text = |j: &Json, k: &str| j.get(k).str().unwrap_or("").trim().to_owned();
-        let list = |j: &Json, k: &str| j.get(k).arr().iter().filter_map(|v| v.str()).map(str::to_owned).collect::<Vec<_>>();
-        let endings = |j: &Json| list(j, "files").iter().map(|f| f.trim_start_matches(['*', '.']).to_owned()).collect::<Vec<_>>();
+    fn parse(id: &str, text: &str, answers: &Answers) -> Self {
+        match Json::parse(text.trim_start_matches('\u{feff}')) {
+            Some(mut j) => {
+                let settings = Setting::read(&j);
+                let keys: Vec<_> = settings.iter().flatten().map(|s| (format!("{{set.{}}}", s.key), answers.get(&format!("{id}.{}", s.key)).unwrap_or(&s.usual).clone())).collect();
+                answer(&mut j, &keys.iter().map(|k| (k.0.as_str(), k.1.clone())).collect::<Vec<_>>(), false);
+                let mut p = Self::read(id, &j);
+                match settings {
+                    Ok(s) => p.settings = s,
+                    Err(e) => p.problem = e,
+                }
+                p
+            }
+            None => Self { id: id.into(), name: id.into(), problem: "plugin.json is not valid JSON".into(), ..Self::default() },
+        }
+    }
+
+    pub fn read(id: &str, j: &Json) -> Self {
         let mut p = Self { id: id.into(), name: text(j, "name"), about: text(j, "about"), ..Self::default() };
         if p.name.is_empty() {
             p.name = id.into();
@@ -123,11 +248,17 @@ impl Plugin {
         p.commands = j.get("commands").arr().iter().map(|c| read(c, false)).collect();
         p.on_save = j.get("on_save").arr().iter().map(|c| read(c, true)).collect();
         p.snippets = j.get("snippets").arr().iter().map(|s| Snippet { key: text(s, "key"), text: s.get("text").str().unwrap_or("").into(), files: endings(s) }).filter(|s| !s.key.is_empty()).collect();
-        for l in j.get("languages").arr() {
-            match Lang::by_name(&text(l, "like")) {
-                Some(lang) => p.languages.extend(endings(l).into_iter().map(|e| (e.to_lowercase(), lang))),
-                None => problem = format!("There are no colours called \"{}\"", text(l, "like")),
+        let more = (|| -> Result<(), String> {
+            if let Some(s) = unanswered(j) {
+                return Err(format!("It asks for a setting called \"{s}\", but has none"));
             }
+            p.languages = Language::read(j)?;
+            p.server = Server::read(j)?;
+            p.project = Project::read(j, &p.name)?;
+            Ok(())
+        })();
+        if let Err(e) = more {
+            problem = e;
         }
         p.problem = problem;
         p
@@ -137,19 +268,57 @@ impl Plugin {
     pub fn summary(&self) -> String {
         let n = |n: usize, what: &str| (n > 0).then(|| format!("{n} {what}{}", if n == 1 { "" } else { "s" }));
         let saving = n(self.on_save.len(), "step").map(|s| s + " after saving");
-        let mut v: Vec<String> = [n(self.commands.len(), "command"), saving, n(self.snippets.len(), "snippet"), n(self.languages.len(), "file type")].into_iter().flatten().collect();
-        let mut programs: Vec<&str> = self.commands.iter().chain(&self.on_save).map(|c| c.run.as_str()).collect();
-        programs.sort();
-        programs.dedup();
+        let mut v: Vec<String> = [n(self.commands.len(), "command"), saving, n(self.snippets.len(), "snippet"), n(self.languages.len(), "file type"), n(self.project.as_ref().map_or(0, |p| p.programs().count()), "task")].into_iter().flatten().collect();
+        let programs = self.programs();
         if !programs.is_empty() {
             v.push(format!("runs {}", programs.join(", ")));
         }
         v.join(" · ")
     }
+
+    /// Every program it may start.
+    pub fn programs(&self) -> Vec<&str> {
+        let mut v: Vec<&str> = self.commands.iter().chain(&self.on_save).map(|c| c.run.as_str()).chain(self.server.iter().map(|s| s.run.as_str())).chain(self.project.iter().flat_map(|p| p.programs())).collect();
+        v.sort();
+        v.dedup();
+        v
+    }
+
+    /// Brings a whole language, not just colours for some files.
+    pub fn is_language(&self) -> bool {
+        !self.languages.is_empty() && (self.server.is_some() || self.project.is_some())
+    }
+
+    /// All that a search looks through, in small letters.
+    pub fn words(&self) -> String {
+        let endings: Vec<_> = self.languages.iter().map(|l| format!(".{}", l.ending)).collect();
+        format!("{} {} {} {} {}", self.name, self.about, self.brings().join(" "), self.summary(), endings.join(" ")).to_lowercase()
+    }
+
+    /// What it is, in a word or two each. A language says it all.
+    pub fn brings(&self) -> Vec<&'static str> {
+        if self.is_language() {
+            return vec![LANGUAGE];
+        }
+        let all = [
+            (self.server.is_some(), "Code help"),
+            (self.project.is_some(), "Build and run"),
+            (!self.commands.is_empty(), "Commands"),
+            (!self.on_save.is_empty(), "After saving"),
+            (!self.snippets.is_empty(), "Snippets"),
+            (!self.languages.is_empty(), "Colours"),
+        ];
+        all.into_iter().filter(|a| a.0).map(|a| a.1).collect()
+    }
 }
 
-/// Every plugin in the folder, also those that are off.
-pub fn all() -> Vec<Plugin> {
+/// Those that can be added with a click and aren't there yet.
+pub fn ready(have: &[Plugin]) -> Vec<Plugin> {
+    EXAMPLES.iter().filter(|e| !have.iter().any(|p| p.id == e.0)).map(|(id, text)| Plugin::parse(id, text, &Answers::new())).collect()
+}
+
+/// Every plugin, also those that are off. Those of Grimoire come first.
+pub fn all(answers: &Answers) -> Vec<Plugin> {
     let mut v: Vec<Plugin> = fs::read_dir(dir())
         .into_iter()
         .flatten()
@@ -157,14 +326,21 @@ pub fn all() -> Vec<Plugin> {
         .filter_map(|e| {
             let id = e.file_name().to_string_lossy().into_owned();
             let text = fs::read_to_string(e.path().join("plugin.json")).ok()?;
-            Some(match Json::parse(text.trim_start_matches('\u{feff}')) {
-                Some(j) => Plugin::read(&id, &j),
-                None => Plugin { name: id.clone(), id, problem: "plugin.json is not valid JSON".into(), ..Plugin::default() },
-            })
+            let mut p = Plugin::parse(&id, &text, answers);
+            // Otherwise it would be on without anyone having said so.
+            if taken(&id) {
+                p.problem = format!("Grimoire has a plugin called {id}. Give this folder another name");
+            }
+            Some(p)
         })
         .collect();
     v.sort_by_key(|p| p.name.to_lowercase());
+    v.splice(0..0, built_in(answers));
     v
+}
+
+pub fn taken(id: &str) -> bool {
+    BUILT_IN.iter().any(|b| b.0.eq_ignore_ascii_case(id))
 }
 
 /// Runs a program to its end and returns what it wrote.
@@ -223,9 +399,25 @@ fn expand(d: &mut Doc, r: Range<usize>, text: &str) {
 
 impl App {
     pub fn load_plugins(&mut self) {
-        self.plugins = all();
-        self.plugins.retain(|p| p.problem.is_empty() && self.cfg.plugins.contains(&p.id));
-        syntax::more(self.plugins.iter().flat_map(|p| p.languages.clone()).collect());
+        let mut new = all(&self.cfg.plugin_settings);
+        new.retain(|p| p.problem.is_empty() && self.cfg.plugin_on(&p.id, p.built_in));
+        if new.iter().eq(self.plugins.iter().map(|p| &**p)) {
+            return;
+        }
+        self.plugins = new.into_iter().map(Arc::new).collect();
+        language::set(self.plugins.clone());
+        // What is open may be something else now.
+        for d in &mut self.docs {
+            d.look_again();
+        }
+        if let Some(root) = self.root.clone() {
+            self.project = crate::project::detect(&root);
+            self.solution = crate::solution::Solution::read(&self.project, &root);
+            self.listing.clear();
+            self.find_runs();
+            self.reindex();
+            self.restart_intel();
+        }
     }
 
     /// Commands of plugins that fit the open file: (name, keys, plugin, number).
@@ -336,7 +528,7 @@ impl App {
 }
 
 /// In one pass, so a file's own text is never taken for a placeholder.
-fn fill(arg: &str, v: &[(&str, String)]) -> String {
+pub fn fill(arg: &str, v: &[(&str, String)]) -> String {
     let (mut out, mut rest) = (String::new(), arg);
     while let Some((i, k, to)) = v.iter().filter_map(|(k, to)| rest.find(k).map(|i| (i, *k, to))).min_by_key(|m| m.0) {
         out += &rest[..i];
@@ -349,7 +541,7 @@ fn fill(arg: &str, v: &[(&str, String)]) -> String {
 /// Makes a plugin's folder. Never touches one that exists.
 pub fn make(id: &str, text: &str) -> Result<PathBuf, String> {
     let d = dir().join(id);
-    if d.exists() {
+    if d.exists() || taken(id) {
         return Err(format!("There is a plugin called {id} already"));
     }
     fs::create_dir_all(&d).and_then(|_| fs::write(d.join("plugin.json"), text)).map_err(|e| e.to_string())?;
@@ -371,15 +563,13 @@ pub const NEW: &str = r#"{
 }
 "#;
 
-/// Ready-made ones to add with a click: (folder, name, what it does, file).
-pub const EXAMPLES: [(&str, &str, &str, &str); 2] = [
+/// Ready-made ones to add with a click: (folder, file).
+pub const EXAMPLES: [(&str, &str); 2] = [
     (
         "snippets",
-        "Snippets for C#, Razor and Unreal",
-        "Type a short name such as prop, cw, upro or ufun and press Tab",
         r#"{
   "name": "Snippets for C#, Razor and Unreal",
-  "about": "Type a short name and press Tab",
+  "about": "Type a short name such as prop, cw, upro or ufun and press Tab",
   "snippets": [
     { "files": ["cs", "razor"], "key": "prop", "text": "public $0 { get; set; }" },
     { "files": ["cs", "razor"], "key": "cw", "text": "Console.WriteLine($0);" },
@@ -398,8 +588,6 @@ pub const EXAMPLES: [(&str, &str, &str, &str); 2] = [
     ),
     (
         "git-extras",
-        "Git extras",
-        "Who wrote each line, and the history of the open file",
         r#"{
   "name": "Git extras",
   "about": "Who wrote each line, and the history of the open file",
@@ -418,17 +606,56 @@ mod tests {
 
     #[test]
     fn plugins_are_read_and_checked() {
-        for (id, name, _, text) in EXAMPLES {
-            let p = Plugin::read(id, &Json::parse(text).expect(id));
-            assert!(p.problem.is_empty() && p.name == name, "{}", p.problem);
+        let usual = Answers::new();
+        let rust = built_in(&usual).pop().unwrap();
+        for p in ready(&[]) {
+            assert!(p.problem.is_empty() && !p.about.is_empty() && !p.brings().is_empty(), "{}: {}", p.id, p.problem);
         }
+        assert_eq!(ready(&ready(&[])), []);
+        assert!(built_in(&usual).iter().all(|p| p.brings() == [LANGUAGE]));
+        assert!([".rs", "cargo", "language"].iter().all(|w| rust.words().contains(w)));
+        let tags = |t: &str| Plugin::read("x", &Json::parse(t).unwrap()).brings();
+        assert_eq!(tags(r#"{"languages": [{"files": ["x"], "like": "json"}], "snippets": [{"key": "a", "text": "b"}]}"#), ["Snippets", "Colours"]);
+        assert_eq!(rust.project.as_ref().unwrap().labels(), ["Build", "Run", "Run optimised", "All tests", "Check", "Clippy"]);
         let p = Plugin::read("x", &Json::parse(NEW).unwrap());
         assert_eq!(p.summary(), "1 command · 1 snippet · runs git");
+        for p in built_in(&usual) {
+            assert!(p.problem.is_empty() && p.built_in && taken(&p.id), "{}: {}", p.id, p.problem);
+        }
+        assert_eq!(rust.summary(), "1 file type · 7 tasks · runs cargo, rust-analyzer");
+        assert!(taken("RUST") && make("Rust", NEW).is_err());
         let bad = |t: &str| !Plugin::read("x", &Json::parse(t).unwrap()).problem.is_empty();
         assert!(bad(r#"{"commands": [{"name": "a"}]}"#) && bad(r#"{"commands": [{"name": "a", "run": "b", "output": "replace"}]}"#) && bad(r#"{"languages": [{"files": ["x"], "like": "klingon"}]}"#));
         let p = Plugin::read("x", &Json::parse(r#"{"on_save": [{"run": "a", "files": ["*.cs"]}, {"run": "b"}]}"#).unwrap());
         assert_eq!(p.summary(), "2 steps after saving · runs a, b");
         assert!(fits(&p.on_save[0].files, Some(Path::new("a/B.CS"))) && !fits(&p.on_save[0].files, None));
+    }
+
+    #[test]
+    fn settings_reach_what_asks_for_them() {
+        let made = |t: &str, v: &[(&str, &str)]| Plugin::parse("p", t, &v.iter().map(|(k, v)| (format!("p.{k}"), v.to_string())).collect());
+        let t = r#"{"settings": [
+            {"key": "fast", "type": "switch", "name": "Fast", "default": true},
+            {"key": "more", "type": "text", "name": "More"},
+            {"key": "how", "type": "choice", "name": "How", "choices": ["a", {"value": "b", "name": "Bee"}]}],
+            "server": {"run": "s", "args": ["--fast={set.fast}", "{set.more}", "-x"], "options": {"on": "{set.fast}", "how": "{set.how}"}},
+            "commands": [{"name": "c", "run": "r", "args": ["{set.how}", "{file}"]}]}"#;
+        let p = made(t, &[]);
+        assert_eq!((p.problem.as_str(), p.settings.len()), ("", 3));
+        let s = p.server.unwrap();
+        assert_eq!((s.args, s.options.get("on").bool(), s.options.get("how").str()), (vec!["--fast=true".into(), "-x".into()], Some(true), Some("a")));
+        assert_eq!(p.commands[0].args, ["a", "{file}"]);
+        let s = made(t, &[("fast", "false"), ("more", "-v"), ("how", "b"), ("gone", "x")]).server.unwrap();
+        assert_eq!((s.args, s.options.get("on").bool(), s.options.get("how").str()), (vec!["--fast=false".into(), "-v".into(), "-x".into()], Some(false), Some("b")));
+        for bad in [r#"{"settings": [{"key": "a", "name": "A", "type": "dial"}]}"#, r#"{"settings": [{"key": "a b", "name": "A", "type": "text"}]}"#, r#"{"settings": [{"key": "a", "name": "A", "type": "choice"}]}"#, r#"{"server": {"run": "{set.x}"}}"#] {
+            assert!(!made(bad, &[]).problem.is_empty(), "{bad}");
+        }
+        // Those of the languages keep saying what they always said.
+        let all = built_in(&Answers::new());
+        assert_eq!(all[0].server.as_ref().unwrap().args, ["--background-index=true", "--header-insertion=never", "-j=4", "--limit-results=100"]);
+        assert_eq!(all[2].server.as_ref().unwrap().options.get("check").get("command").str(), Some("check"));
+        let clippy = built_in(&[("rust.check".to_owned(), "clippy".to_owned())].into());
+        assert_eq!(clippy[2].server.as_ref().unwrap().options.get("check").get("command").str(), Some("clippy"));
     }
 
     #[test]

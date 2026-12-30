@@ -1,0 +1,13 @@
+{
+  "name": "C#",
+  "about": "Code help for C# files in .NET projects",
+  "languages": [
+    { "files": ["cs"], "like": "csharp", "icon": "C#", "colour": "green" }
+  ],
+  "server": {
+    "name": "csharp-ls",
+    "run": "csharp-ls",
+    "reader": "dotnet",
+    "get": "dotnet tool install --global csharp-ls"
+  }
+}

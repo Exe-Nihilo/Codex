@@ -1,19 +1,11 @@
 //! What a Cargo workspace holds: its packages, and the programs in them.
 
-use crate::{files, settings::parse_loose};
+use crate::{files, language::Program, settings::parse_loose};
 use std::{
     fs,
     path::{Path, PathBuf},
 };
 
-/// Something `cargo run` can start.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Program {
-    pub package: String,
-    pub name: String,
-    /// `--bin` or `--example`.
-    pub kind: &'static str,
-}
 
 /// The texts in a list of the `[workspace]` section. It may span lines.
 fn list(text: &str, key: &str) -> Vec<String> {
@@ -67,7 +59,7 @@ pub fn members(root: &Path) -> Vec<PathBuf> {
 /// Programs first, then examples.
 pub fn programs(root: &Path) -> Vec<Program> {
     let mut v: Vec<Program> = std::iter::once(root.join("Cargo.toml")).chain(members(root)).flat_map(|m| of(&m)).collect();
-    v.sort_by_key(|p| p.kind != "--bin");
+    v.sort_by_key(|p| p.example);
     v
 }
 
@@ -83,7 +75,7 @@ pub fn built(args: &[String], root: &Path) -> Option<(Vec<String>, PathBuf, Vec<
     let (name, folder) = match (after("--bin"), after("--example")) {
         (_, Some(e)) => (e, "examples"),
         (Some(b), _) => (b, ""),
-        _ => (programs(root).into_iter().find(|p| p.kind == "--bin")?.name, ""),
+        _ => (programs(root).into_iter().find(|p| !p.example)?.name, ""),
     };
     let profile = after("--profile").map(|p| if p == "dev" { "debug".into() } else { p }).unwrap_or_else(|| if cargo.iter().any(|a| a == "--release" || a == "-r") { "release".into() } else { "debug".into() });
     let mut build = cargo.to_vec();
@@ -115,8 +107,8 @@ fn of(manifest: &Path) -> Vec<Program> {
     let mut examples = get("example", "name");
     examples.extend(within(dir.join("examples")));
     let mut out: Vec<Program> = vec![];
-    for (name, kind) in bins.into_iter().map(|n| (n, "--bin")).chain(examples.into_iter().map(|n| (n, "--example"))) {
-        let p = Program { package: package.clone(), name, kind };
+    for (name, example) in bins.into_iter().map(|n| (n, false)).chain(examples.into_iter().map(|n| (n, true))) {
+        let p = Program { package: package.clone(), name, example };
         if !out.contains(&p) {
             out.push(p);
         }
@@ -149,7 +141,7 @@ mod tests {
             fs::create_dir_all(p.parent().unwrap()).unwrap();
             fs::write(p, t).unwrap();
         }
-        let v: Vec<String> = programs(&dir).iter().map(|p| format!("{} {} {}", p.package, p.kind, p.name)).collect();
+        let v: Vec<String> = programs(&dir).iter().map(|p| format!("{} {} {}", p.package, if p.example { "--example" } else { "--bin" }, p.name)).collect();
         assert_eq!(v, ["my-app --bin my-app", "my-app --bin big", "my-app --bin extra", "tool --bin renamed", "my-app --example demo"]);
 
         let kind = project::detect(&dir);
@@ -157,6 +149,12 @@ mod tests {
         assert_eq!(s.projects.iter().skip(1).map(|p| p.0.as_str()).collect::<Vec<_>>(), ["app", "tool"]);
         let runs = run::discover(&kind, &dir, &s, "");
         assert_eq!(runs.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["Run my-app", "Run my-app optimised", "Run big", "Run big optimised", "Run extra", "Run extra optimised", "Run renamed", "Run renamed optimised", "Run demo", "All tests"]);
+
+        // The plugin's tasks say what they always said.
+        let file = dir.join("Cargo.toml").display().to_string();
+        let tasks: Vec<String> = kind.tasks(&dir, "").iter().map(|t| format!("{} = {} {}", t.name, t.program.display(), t.args.join(" ").replace(&file, "F"))).collect();
+        assert_eq!(tasks[..3], ["Build = cargo build --workspace --manifest-path F", "Run my-app = cargo run -p my-app --bin my-app --manifest-path F", "Run my-app optimised = cargo run -p my-app --bin my-app --release --manifest-path F"]);
+        assert_eq!(tasks[9..], ["Run demo = cargo run -p my-app --example demo --manifest-path F", "All tests = cargo test --workspace --manifest-path F", "Check = cargo check --workspace --all-targets --manifest-path F", "Clippy = cargo clippy --workspace --all-targets --manifest-path F"]);
 
         // `src/bin` can be seen, and each package is shown once.
         let (extra, mut open) = (dir.join("crates").join("app").join("src").join("bin").join("extra.rs"), HashSet::new());

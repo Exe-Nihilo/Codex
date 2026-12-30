@@ -1,10 +1,11 @@
 //! Works out what kind of project a folder holds and how to build it.
 
-use crate::json::Json;
+use crate::{json::Json, language, plugins::Plugin};
 use std::{
     fs,
     path::{Path, PathBuf},
     process::Command,
+    sync::Arc,
 };
 
 #[derive(Clone, Debug, PartialEq, Default)]
@@ -17,8 +18,10 @@ pub enum Kind {
     DotNet {
         solution: PathBuf,
     },
-    Rust {
-        manifest: PathBuf,
+    /// What a plugin knows how to handle.
+    Plugin {
+        plugin: Arc<Plugin>,
+        file: PathBuf,
     },
     #[default]
     Folder,
@@ -45,7 +48,7 @@ pub fn command(program: impl AsRef<std::ffi::OsStr>) -> Command {
     c
 }
 
-fn first(root: &Path, exts: &[&str]) -> Option<PathBuf> {
+pub fn first(root: &Path, exts: &[&str]) -> Option<PathBuf> {
     let files: Vec<_> = fs::read_dir(root).ok()?.flatten().map(|e| e.path()).collect();
     exts.iter().find_map(|x| files.iter().find(|p| p.extension().is_some_and(|e| e == *x)).cloned())
 }
@@ -72,8 +75,7 @@ pub fn detect(root: &Path) -> Kind {
     if let Some(solution) = first(root, &["slnx", "sln", "csproj"]) {
         return Kind::DotNet { solution };
     }
-    let manifest = root.join("Cargo.toml");
-    if manifest.is_file() { Kind::Rust { manifest } } else { Kind::Folder }
+    language::project(root).map_or(Kind::Folder, |(plugin, file)| Kind::Plugin { plugin, file })
 }
 
 /// A few words about a folder, cheap enough to ask for many of them.
@@ -87,8 +89,8 @@ pub fn describe(root: &Path) -> String {
     }
     if first(root, &["slnx", "sln", "csproj"]).is_some() {
         ".NET".into()
-    } else if root.join("Cargo.toml").is_file() {
-        "Rust".into()
+    } else if let Some(p) = language::project(root).and_then(|p| p.0.project.clone()) {
+        p.name
     } else if root.is_dir() {
         "Folder".into()
     } else {
@@ -138,23 +140,7 @@ impl Kind {
                 }
                 v
             }
-            Self::Rust { manifest } => {
-                let s = manifest.display().to_string();
-                let cargo = |name: &str, args: &[&str]| task(name.into(), "cargo".into(), args.iter().map(|a| (*a).to_owned()).chain(["--manifest-path".into(), s.clone()]).collect());
-                let mut v = vec![cargo("Build", &["build", "--workspace"])];
-                let programs = crate::cargo::programs(root);
-                for p in &programs {
-                    // Most projects have one program, so its name says nothing new.
-                    let name = if programs.iter().filter(|p| p.kind == "--bin").count() == 1 && p.kind == "--bin" { "Run".to_owned() } else { format!("Run {}", p.name) };
-                    let args = ["run", "-p", &p.package, p.kind, &p.name];
-                    v.push(cargo(&name, &args));
-                    if p.kind == "--bin" {
-                        v.push(cargo(&format!("{name} optimised"), &[&args[..], &["--release"]].concat()));
-                    }
-                }
-                v.extend([cargo("All tests", &["test", "--workspace"]), cargo("Check", &["check", "--workspace", "--all-targets"]), cargo("Clippy", &["clippy", "--workspace", "--all-targets"])]);
-                v
-            }
+            Self::Plugin { plugin, file } => plugin.project.iter().flat_map(|p| p.tasks(root, file)).map(|t| t.0).collect(),
             _ => vec![],
         }
     }

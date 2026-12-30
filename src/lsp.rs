@@ -1,11 +1,9 @@
-//! Talks to language servers (clangd for C++, csharp-ls for C#,
-//! rust-analyzer for Rust).
+//! Talks to the language servers that plugins name.
 
 use crate::{
     doc::{Diag, Doc},
     json::{Json, obj},
-    project,
-    syntax::Lang,
+    language, project,
 };
 use std::{
     collections::HashMap,
@@ -16,23 +14,9 @@ use std::{
     time::Instant,
 };
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
-pub enum Kind {
-    Cpp,
-    CSharp,
-    Rust,
-}
-
-impl Kind {
-    pub fn of(lang: Lang) -> Option<Self> {
-        match lang {
-            Lang::Cpp => Some(Self::Cpp),
-            Lang::CSharp => Some(Self::CSharp),
-            Lang::Rust => Some(Self::Rust),
-            // csharp-ls misreads .razor files as plain C# and reports false errors.
-            _ => None,
-        }
-    }
+/// The id of the plugin whose server helps with this file.
+pub fn helper(doc: &Doc) -> Option<String> {
+    doc.path.as_deref().and_then(language::of_file).filter(|l| l.0.server.is_some()).map(|l| l.0.id.clone())
 }
 
 /// Why a request was sent, so its answer goes to the right place.
@@ -276,7 +260,8 @@ impl Server {
         let text = || Json::from(doc.rope.to_string());
         match self.open.insert(doc.id, (uri.clone(), doc.version)) {
             None => {
-                let d = obj([("uri", uri.into()), ("languageId", doc.lang.lsp_id().into()), ("version", (doc.version as usize).into()), ("text", text())]);
+                let id = language::of_file(path).map_or_else(|| doc.lang.lsp_id().to_owned(), |l| l.1.id);
+                let d = obj([("uri", uri.into()), ("languageId", id.into()), ("version", (doc.version as usize).into()), ("text", text())]);
                 self.notify("textDocument/didOpen", obj([("textDocument", d)]));
             }
             Some((_, v)) if v != doc.version => {

@@ -4,13 +4,15 @@ use crate::{
     app::{App, Bottom, Cmd, Msg, same},
     config::{read_json, write_json},
     debug::{Debugger, Frame, News, Order, Place, Start, Var},
+    doc::Doc,
     editor::Gutter,
     json::{Json, obj},
+    language,
     look::{self, Icon},
+    plugins::{self, Plugin},
     project::{Kind, Task},
     run::{self, Config},
     runner::{self, Event, Job},
-    syntax::Lang,
     theme::Theme,
 };
 use eframe::egui::{self, Align2, Popup, Pos2, RichText, ScrollArea, Sense, Ui, vec2};
@@ -54,9 +56,9 @@ impl Session {
     }
 }
 
-/// Languages that end up as native code with symbols.
-pub fn native(l: Lang) -> bool {
-    matches!(l, Lang::Cpp | Lang::Rust)
+/// Files that end up as native code with symbols.
+pub fn native(d: &Doc) -> bool {
+    d.path.as_deref().and_then(language::of_file).is_some_and(|l| l.1.debug)
 }
 
 fn file() -> PathBuf {
@@ -111,14 +113,17 @@ fn natvis(kind: &Kind) -> Vec<PathBuf> {
 /// debugged.
 fn direct(mut c: Config, root: &Path) -> Result<Config, String> {
     let program = Path::new(c.program.trim().trim_matches('"')).file_stem().unwrap_or_default().to_string_lossy().to_lowercase();
+    let reader = |p: &Plugin| p.project.as_ref().and_then(|j| j.reader).filter(|r| r.program() == program);
+    if let Some(r) = language::on().iter().find_map(|p| reader(p)) {
+        let args = run::split(&c.args);
+        let (build, exe, rest) = r.built(&args, root).ok_or("Choose a program to debug it. Tests can't be debugged yet.")?;
+        c.before = run::join(&[&[c.program.clone()], &build[..]].concat());
+        (c.program, c.args) = (exe.display().to_string(), run::join(&rest));
+    } else if let Some(p) = plugins::built_in(&Default::default()).iter().find(|p| reader(p).is_some()) {
+        return Err(format!("Switch on {} in Settings > Plugins to debug what {program} starts", p.name));
+    }
     match program.as_str() {
-        "cargo" => {
-            let args = run::split(&c.args);
-            let (build, exe, rest) = crate::cargo::built(&args, root).ok_or("Choose a program to debug it. Tests can't be debugged yet.")?;
-            c.before = run::join(&[&[c.program.clone()], &build[..]].concat());
-            (c.program, c.args) = (exe.display().to_string(), run::join(&rest));
-        }
-        "dotnet" => return Err("The debugger only knows C++ and Rust so far, not .NET".into()),
+        "dotnet" => return Err(format!("The debugger only knows {} so far, not .NET", language::debugged())),
         "docker" | "cmd" | "powershell" => return Err(format!("{program} can't be debugged")),
         _ => {}
     }
@@ -157,8 +162,8 @@ impl App {
     pub fn toggle_point(&mut self, line: usize) {
         let Some(d) = self.doc() else { return };
         let Some(path) = d.path.clone() else { return };
-        if !native(d.lang) {
-            return self.say("Breakpoints work in C++ and Rust so far");
+        if !native(d) {
+            return self.say(format!("Breakpoints work in {} so far", language::debugged()));
         }
         match self.debug.points.iter().position(|p| p.1 == line && same(&p.0, &path)) {
             Some(i) => _ = self.debug.points.remove(i),
@@ -195,7 +200,7 @@ impl App {
         // Steps are so short that the line would only flicker.
         let s = s.filter(|s| s.running.is_none_or(|t| t.elapsed() < Duration::from_millis(200)));
         let at = s.and_then(|s| s.stack.get(s.frame)?.place.as_ref().filter(|p| same(&p.0, path)).map(|p| (p.1, s.frame == 0)));
-        Gutter { on: native(d.lang), points, at }
+        Gutter { on: native(d), points, at }
     }
 
     // ---- the program ----
@@ -384,7 +389,7 @@ impl App {
 
     /// Asks the program about the name under the mouse. False if it can't tell.
     pub fn hover_value(&mut self, at: usize, pos: Pos2) -> bool {
-        let Some(d) = self.doc().filter(|d| native(d.lang)) else { return false };
+        let Some(d) = self.doc().filter(|d| native(d)) else { return false };
         let l = d.line_of(at);
         let Some(e) = expression(&d.line_text(l), at - d.rope.line_to_char(l)) else { return false };
         let Some(s) = self.debug.session.as_ref().filter(|s| s.paused()) else { return false };
@@ -534,7 +539,7 @@ impl App {
     /// All breakpoints, while nothing is debugged.
     fn points_panel(&mut self, ui: &mut Ui, t: &Theme) {
         if self.debug.points.is_empty() {
-            ui.label(RichText::new("No breakpoints. Click left of a line number in C++ or Rust, or press F9, then choose Debug.").color(t.muted()));
+            ui.label(RichText::new(format!("No breakpoints. Click left of a line number in {}, or press F9, then choose Debug.", language::debugged().replace(" and ", " or "))).color(t.muted()));
             return;
         }
         let (mut go, mut gone) = (None, None);

@@ -5,8 +5,9 @@ use crate::{
     app::{App, Bottom, Msg, same},
     doc::Diag,
     files::Hit,
-    json::{Json, obj},
-    lsp::{self, Kind, Popup, Server, Want},
+    language::Helper,
+    lsp::{self, Popup, Server, Want},
+    plugins::Plugin,
     project,
     theme::Theme,
 };
@@ -14,16 +15,22 @@ use eframe::egui::{self, Align2, Key, Modifiers, Pos2, RichText, Stroke, vec2};
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
-const NO_RUST: &str = "Rust code help needs rust-analyzer. Get it with \"rustup component add rust-analyzer\", then use \"Restart code intelligence\".";
+/// Says how to get the server of a plugin that isn't there, if it is known.
+fn missing(plugin: &Plugin) -> Option<String> {
+    let s = plugin.server.as_ref().filter(|s| !s.get.is_empty())?;
+    Some(format!("{} code help needs {}. Get it with \"{}\", then use \"Restart code intelligence\".", plugin.name, s.name, s.get))
+}
 
 #[derive(Default)]
 pub struct Intel {
-    pub servers: HashMap<Kind, Server>,
-    /// Kinds that failed or stopped. Not restarted until asked.
-    pub off: HashMap<Kind, String>,
+    /// By the id of the plugin they are from.
+    pub servers: HashMap<String, Server>,
+    /// Those that failed or stopped. Not restarted until asked.
+    pub off: HashMap<String, String>,
     pub popup: Option<Popup>,
     /// Text, screen position, and the document position it belongs to.
     pub hover: Option<(String, Pos2, usize)>,
@@ -38,74 +45,74 @@ fn key(p: &Path) -> PathBuf {
 
 impl App {
     fn server(&mut self) -> Option<&mut Server> {
-        let kind = Kind::of(self.doc()?.lang)?;
-        self.intel.servers.get_mut(&kind)
+        let id = lsp::helper(self.doc()?)?;
+        self.intel.servers.get_mut(&id)
+    }
+
+    fn plugin_of(&self, id: &str) -> Option<Arc<Plugin>> {
+        self.plugins.iter().find(|p| p.id == id).cloned()
+    }
+
+    /// Stops every server. What is open starts its own again.
+    pub fn restart_intel(&mut self) {
+        self.intel.servers.clear();
+        self.intel.off.clear();
+        self.session += 1;
+        self.intel.diags.clear();
+        self.docs.iter_mut().for_each(|d| d.diags.clear());
     }
 
     /// Starts the right server for the open file, and keeps it up to date.
     pub fn intel_sync(&mut self) {
         let Some(root) = self.root.clone() else { return };
-        let Some(kind) = self.doc().and_then(|d| d.path.as_ref().and(Kind::of(d.lang))) else { return };
-        // Unreal's .sln is for C++, so C# support would only waste memory there.
-        let wanted = match (&self.project, kind) {
-            (project::Kind::DotNet { .. }, Kind::CSharp) => self.cfg.csharp,
-            (project::Kind::Rust { .. }, Kind::Rust) => self.cfg.rust,
-            (_, Kind::Cpp) => self.cfg.cpp,
-            _ => false,
+        let Some(kind) = self.doc().and_then(|d| lsp::helper(d)) else { return };
+        let Some(plugin) = self.plugin_of(&kind) else { return };
+        let Some(server) = plugin.server.clone() else { return };
+        let wanted = match server.reader {
+            // Unreal's .sln is for C++, so C# support would only waste memory there.
+            Some(Helper::DotNet) => matches!(self.project, project::Kind::DotNet { .. }),
+            // A server for a kind of project is lost without one.
+            _ => plugin.project.is_none() || matches!(&self.project, project::Kind::Plugin { plugin, .. } if plugin.id == kind),
         };
-        if !wanted || self.intel.off.contains_key(&kind) {
+        if !wanted || self.cfg.no_help.contains(&kind) || self.intel.off.contains_key(&kind) {
             return;
         }
         if !self.intel.servers.contains_key(&kind) {
-            let (exe, args) = match kind {
-                Kind::Cpp => {
-                    let mut a: Vec<String> = ["--background-index", "--header-insertion=never", "-j=4", "--limit-results=100"].map(String::from).to_vec();
-                    if let project::Kind::Unreal { engine: Some(engine), .. } = &self.project {
-                        let cache = project::cache(&root);
-                        if self.index.is_empty() {
+            let mut args = server.args;
+            match (server.reader, &self.project) {
+                (Some(Helper::Unreal), project::Kind::Unreal { engine: Some(engine), .. }) => {
+                    let cache = project::cache(&root);
+                    if self.index.is_empty() {
+                        return;
+                    }
+                    match crate::unreal::compile_database(&root, engine, &self.index, &cache) {
+                        Ok(n) if n > 0 => args.push(format!("--compile-commands-dir={}", cache.display())),
+                        other => {
+                            let why = other.err().map_or("build the project once first".into(), |e| e.to_string());
+                            self.error(format!("No C++ code intelligence yet: {why}"));
+                            self.intel.off.insert(kind, "needs a build".into());
                             return;
                         }
-                        match crate::unreal::compile_database(&root, engine, &self.index, &cache) {
-                            Ok(n) if n > 0 => a.push(format!("--compile-commands-dir={}", cache.display())),
-                            other => {
-                                let why = other.err().map_or("build the project once first".into(), |e| e.to_string());
-                                self.error(format!("No C++ code intelligence yet: {why}"));
-                                self.intel.off.insert(kind, "needs a build".into());
-                                return;
-                            }
-                        }
                     }
-                    (self.cfg.clangd.clone(), a)
                 }
-                Kind::CSharp => {
-                    let mut a = vec![];
-                    if let project::Kind::DotNet { solution } = &self.project
-                        && solution.extension().is_some_and(|e| e != "csproj")
-                    {
-                        a.extend(["--solution".into(), solution.file_name().unwrap_or_default().to_string_lossy().into_owned()]);
-                    }
-                    (self.cfg.csharp_ls.clone(), a)
+                (Some(Helper::DotNet), project::Kind::DotNet { solution }) if solution.extension().is_some_and(|e| e != "csproj") => {
+                    args.extend(["--solution".into(), solution.file_name().unwrap_or_default().to_string_lossy().into_owned()]);
                 }
-                Kind::Rust => (self.cfg.rust_analyzer.clone(), vec![]),
-            };
-            if exe.trim().is_empty() {
-                self.intel.off.insert(kind, "off".into());
-                return;
+                _ => {}
             }
+            let exe = self.cfg.programs.get(&server.name).cloned().unwrap_or(server.run);
             let (tx, ctx, session) = (self.tx.clone(), self.ctx.clone(), self.session);
+            let whose = kind.clone();
             let deliver = move |m| {
-                let _ = tx.send(Msg::Lsp(session, kind, m));
+                let _ = tx.send(Msg::Lsp(session, whose.clone(), m));
                 ctx.request_repaint();
             };
-            // Its checks get a folder of their own in `target`. Otherwise they
-            // and a build would wait for each other.
-            let options = if kind == Kind::Rust { obj([("cargo", obj([("targetDir", true.into())]))]) } else { Json::Null };
-            match Server::start(&exe, &args, &root, options, deliver) {
+            match Server::start(&exe, &args, &root, server.options, deliver) {
                 Ok(s) => {
-                    self.intel.servers.insert(kind, s);
+                    self.intel.servers.insert(kind.clone(), s);
                 }
                 Err(e) => {
-                    self.error(if kind == Kind::Rust { NO_RUST.into() } else { format!("Can't start {exe}: {e}") });
+                    self.error(missing(&plugin).unwrap_or_else(|| format!("Can't start {exe}: {e}. Say where it is in Settings > Plugins > {}", plugin.name)));
                     self.intel.off.insert(kind, "not found".into());
                     return;
                 }
@@ -122,7 +129,7 @@ impl App {
 
     pub fn ask(&mut self, want: Want, at: usize, name: &str) {
         let Some(d) = self.docs.iter().find(|d| Some(d.id) == self.active) else { return };
-        let Some(s) = Kind::of(d.lang).and_then(|k| self.intel.servers.get_mut(&k)) else { return };
+        let Some(s) = lsp::helper(d).and_then(|k| self.intel.servers.get_mut(&k)) else { return };
         s.ask(d, at, want, name);
     }
 
@@ -146,16 +153,18 @@ impl App {
         }
     }
 
-    pub fn intel_message(&mut self, kind: Kind, m: Option<crate::json::Json>) {
+    pub fn intel_message(&mut self, kind: String, m: Option<crate::json::Json>) {
         let Some(m) = m else {
             let ready = self.intel.servers.remove(&kind).is_some_and(|s| s.ready);
-            if kind == Kind::Rust && !ready {
-                // rustup has a stand-in for it that only says it isn't there.
+            let plugin = self.plugin_of(&kind);
+            // rustup has a stand-in for rust-analyzer that only says it isn't there.
+            if let Some(why) = plugin.as_deref().filter(|_| !ready).and_then(missing) {
                 self.intel.off.insert(kind, "not installed".into());
-                return self.error(NO_RUST);
+                return self.error(why);
             }
+            let name = plugin.map_or(kind.clone(), |p| p.name.clone());
             self.intel.off.insert(kind, "stopped".into());
-            self.error(format!("The {kind:?} language server stopped. Use \"Restart code intelligence\" to try again."));
+            self.error(format!("The {name} language server stopped. Use \"Restart code intelligence\" to try again."));
             return;
         };
         let Some(answer) = self.intel.servers.get_mut(&kind).and_then(|s| s.receive(m)) else { return };
@@ -391,14 +400,10 @@ impl App {
     }
 
     pub fn intel_status(&mut self) -> String {
-        let Some(kind) = self.doc().and_then(|d| Kind::of(d.lang)) else { return String::new() };
+        let Some(kind) = self.doc().and_then(|d| lsp::helper(d)) else { return String::new() };
         let text = self.server().map(|s| s.status.clone()).or_else(|| self.intel.off.get(&kind).cloned()).unwrap_or_default();
         let short: String = text.chars().take(40).collect();
-        if short.is_empty() { short } else { format!("{}: {short}", match kind {
-            Kind::Cpp => "c++",
-            Kind::CSharp => "c#",
-            Kind::Rust => "rust",
-        }) }
+        if short.is_empty() { short } else { format!("{}: {short}", self.plugin_of(&kind).map_or(kind, |p| p.name.to_lowercase())) }
     }
 
     pub fn rename_ui(&mut self, ctx: &egui::Context, t: &Theme) {

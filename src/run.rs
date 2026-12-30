@@ -162,7 +162,7 @@ pub fn discover(kind: &Kind, root: &Path, solution: &Solution, unreal: &str) -> 
             }
             v.extend(find("Run tests").map(|t| Config::of("All tests", t)));
         }
-        Kind::Rust { .. } => v.extend(tasks.iter().filter(|t| t.name.starts_with("Run") || t.name == "All tests").map(|t| Config::of(t.name.clone(), t))),
+        Kind::Plugin { plugin, file } => v.extend(plugin.project.iter().flat_map(|p| p.tasks(root, file)).filter(|t| t.1).map(|(t, _)| Config::of(t.name.clone(), &t))),
         Kind::Folder => {}
     }
     v

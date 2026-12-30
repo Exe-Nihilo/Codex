@@ -130,10 +130,10 @@ To make a release:
 ## Plugins
 
 A plugin is a folder in `~/.config/grimoire/plugins` with a `plugin.json`.
-Settings > Plugins makes one, adds two ready-made ones (snippets for C#, Razor and
-Unreal; who wrote a file and its history in git) and switches them on. A new one is
-off until you do. A plugin that runs programs can do whatever those can. Projects
-can't bring plugins with them.
+Settings > Plugins lists them all, those that are on first, with the settings of
+each beside the list. It makes new ones too. C++, C# and Rust are on at first;
+one of your own is off until you switch it on. A plugin that runs programs can do
+whatever those can. Projects can't bring plugins with them.
 
 ```json
 {
@@ -157,11 +157,67 @@ can't bring plugins with them.
 - Snippets: type the key, then Tab. `$0` is where the cursor goes.
 - `like`: text, cpp, csharp, razor, html, css, json, ini, sql, rust or script.
 
+### Languages
+
+A plugin can bring a whole language: its files, its code help and its projects.
+C++, C# and Rust are plugins like that; their files are in [plugins](plugins).
+A plugin for Go would be:
+
+```json
+{
+  "name": "Go",
+  "languages": [ { "files": ["go"], "like": "cpp", "id": "go", "icon": "Go", "colour": "cyan" } ],
+  "server": { "run": "gopls", "get": "go install golang.org/x/tools/gopls@latest" },
+  "project": {
+    "found_by": ["go.mod"],
+    "tasks": [
+      { "name": "Build", "run": "go", "args": ["build", "./..."] },
+      { "name": "Run", "run": "go", "args": ["run", "."], "run_menu": true }
+    ]
+  }
+}
+```
+
+- `languages`: `id` is what the language server calls it, without one the same as
+  `like`. `colour` of the icon: red, green, yellow, blue, magenta or cyan.
+  `debug`: it becomes native code, so breakpoints work.
+- `server`: the language server, with `args` and `options` (sent as it starts).
+  `get` is shown when it is missing. With a `project`, it only starts in one.
+- `project`: `found_by` is a file such as `go.mod` or `*.sln`. `show` lists folders
+  that would be left out otherwise. Unreal and .NET projects are looked for first.
+- `tasks`: `args` may hold `{file}` (the one it was found by) and `{project}`.
+  `run_menu` puts it in the run menu too.
+- `reader`: built-in code that finds the parts of a project. There is only `cargo`.
+  With it, a task can be for `each` `program` or `example`, with `{package}` and
+  `{program}`.
+
+Unreal, .NET and Blazor projects are still part of Grimoire itself. The servers
+for C++ and C# ask it about them with `"reader": "unreal"` and `"dotnet"`.
+
+### Settings of a plugin
+
+A plugin can ask for settings, which appear on its page in Settings > Plugins:
+
+```json
+"settings": [
+  { "key": "race", "type": "switch", "name": "Find races", "about": "Slower", "default": false },
+  { "key": "tags", "type": "text", "name": "Build tags" },
+  { "key": "level", "type": "choice", "name": "Checks", "default": "all",
+    "choices": [ { "value": "all", "name": "All of them" }, { "value": "few", "name": "Only a few" } ] }
+]
+```
+
+- `type`: `switch`, `text`, `file` or `choice`.
+- `{set.race}` stands for the answer anywhere in the file: `"args": ["-race={set.race}"]`.
+  A switch is `true` or `false`. An argument that is only an empty answer is left out.
+- Those with a `server` get two settings by themselves: whether there is code help,
+  and where the program is.
+
 ## Third-party code
 
 Two libraries: egui/eframe (window and text drawing) and ropey (text storage).
 Optional outside programs: clangd, csharp-ls, rust-analyzer, git, dv.
-clangd is found if it is on the PATH; otherwise choose it in Settings > Code help.
+clangd is found if it is on the PATH; otherwise choose it in Settings > Plugins > C++.
 
 For Rust, get rust-analyzer with `rustup component add rust-analyzer`. It checks
 in `target/rust-analyzer`, so it never holds up a build. Every program and example

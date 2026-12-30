@@ -24,12 +24,15 @@ pub fn is_binary(path: &Path) -> bool {
 /// Folders first, then files, both by name. Follows Windows junctions.
 pub fn children(dir: &Path) -> Vec<(PathBuf, bool)> {
     // In a Rust package, `src/bin` holds programs and not what a build left.
-    let programs = dir.file_name().is_some_and(|n| n == "src") && dir.with_file_name("Cargo.toml").is_file();
+    let show = |name: &str| crate::language::shown(dir, name);
     let mut v: Vec<_> = fs::read_dir(dir)
         .into_iter()
         .flatten()
         .flatten()
-        .filter(|e| !is_noise(&e.file_name().to_string_lossy()) || (programs && e.file_name() == "bin"))
+        .filter(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            !is_noise(&name) || show(&name)
+        })
         .map(|e| {
             let p = e.path();
             let d = e.file_type().map_or(false, |t| if t.is_symlink() { p.is_dir() } else { t.is_dir() });

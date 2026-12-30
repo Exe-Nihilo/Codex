@@ -162,6 +162,13 @@ impl Doc {
         self.lang = Lang::of(&to);
         self.path = Some(to);
     }
+    /// What its ending means may have changed.
+    pub fn look_again(&mut self) {
+        if let Some(p) = &self.path {
+            self.lang = Lang::of(p);
+            self.hl = Default::default();
+        }
+    }
     pub fn dirty(&self) -> bool {
         self.rev != self.saved_rev
     }

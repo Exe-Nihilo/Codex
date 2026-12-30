@@ -1,0 +1,19 @@
+{
+  "name": "C++",
+  "about": "C++ and shaders: code help and debugging, also in Unreal projects",
+  "languages": [
+    { "files": ["cpp", "cc", "c"], "like": "cpp", "icon": "C+", "colour": "blue", "debug": true },
+    { "files": ["h", "hpp", "inl"], "like": "cpp", "icon": "H", "colour": "magenta", "debug": true },
+    { "files": ["usf", "ush", "hlsl"], "like": "cpp", "icon": "fx", "colour": "cyan", "debug": true }
+  ],
+  "settings": [
+    { "key": "index", "type": "switch", "name": "Look through the whole project", "default": true,
+      "about": "Finds usages in files that aren't open. Takes time and memory at first" }
+  ],
+  "server": {
+    "name": "clangd",
+    "run": "clangd",
+    "args": ["--background-index={set.index}", "--header-insertion=never", "-j=4", "--limit-results=100"],
+    "reader": "unreal"
+  }
+}

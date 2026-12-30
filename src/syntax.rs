@@ -40,32 +40,22 @@ pub enum Tok {
     Hunk,
 }
 
-/// Endings that plugins give the colours of a language.
-static MORE: std::sync::RwLock<Vec<(String, Lang)>> = std::sync::RwLock::new(vec![]);
-
-pub fn more(v: Vec<(String, Lang)>) {
-    if let Ok(mut m) = MORE.write() {
-        *m = v;
-    }
-}
 
 impl Lang {
     pub fn of(path: &Path) -> Self {
         let name = path.file_name().unwrap_or_default().to_string_lossy().to_lowercase();
         match name.rsplit('.').next().unwrap_or("") {
-            "h" | "hpp" | "cpp" | "c" | "cc" | "inl" | "usf" | "ush" | "hlsl" => Self::Cpp,
-            "cs" => Self::CSharp,
+
             "razor" | "cshtml" => Self::Razor,
             "html" | "xml" | "csproj" | "props" | "targets" | "xaml" | "svg" | "slnx" => Self::Markup,
             "css" | "scss" => Self::Css,
             "json" | "uproject" | "uplugin" | "js" | "ts" | "qml" => Self::Json,
             "ini" | "toml" | "yml" | "yaml" | "editorconfig" | "gitignore" | "dvignore" => Self::Ini,
             "sql" => Self::Sql,
-            "rs" => Self::Rust,
             "ps1" | "sh" | "py" | "bat" => Self::Script,
             "diff" | "patch" => Self::Diff,
             // What plugins know, if any.
-            e => MORE.read().ok().and_then(|m| m.iter().find(|x| x.0 == e).map(|x| x.1)).unwrap_or(Self::Plain),
+            e => crate::language::of(e).map_or(Self::Plain, |l| l.1.like),
         }
     }
 
@@ -96,12 +86,11 @@ impl Lang {
         }
     }
 
-    /// Name used by the language server protocol.
+    /// Name used by the language server protocol. Plugins say theirs.
     pub fn lsp_id(self) -> &'static str {
         match self {
             Self::Cpp => "cpp",
             Self::CSharp => "csharp",
-            Self::Rust => "rust",
             Self::Razor => "aspnetcorerazor",
             _ => "plaintext",
         }

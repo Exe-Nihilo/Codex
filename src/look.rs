@@ -148,29 +148,28 @@ pub fn drop(ui: &mut Ui, t: &Theme, i: Option<(Icon, Color32)>, text: &str) -> R
 }
 
 /// Letters that stand for a kind of file, and their colour in the theme.
-fn letters(path: &Path) -> Option<(&'static str, usize)> {
+fn letters(path: &Path) -> Option<(String, usize)> {
     let name = path.file_name().unwrap_or_default().to_string_lossy().to_lowercase();
-    Some(match name.rsplit('.').next().unwrap_or("") {
-        "cs" => ("C#", 2),
+    let (text, color) = match name.rsplit('.').next().unwrap_or("") {
+
         "razor" | "cshtml" => ("@", 5),
         "csproj" | "fsproj" | "sln" | "slnx" => ("C#", 5),
-        "cpp" | "cc" | "c" => ("C+", 4),
-        "h" | "hpp" | "inl" => ("H", 5),
-        "usf" | "ush" | "hlsl" => ("fx", 6),
+
         "css" | "scss" => ("#", 4),
         "js" => ("JS", 3),
         "ts" => ("TS", 4),
         "json" | "uproject" | "uplugin" => ("{}", 3),
         "sql" | "sqlproj" => ("SQ", 6),
-        "rs" => ("Rs", 1),
+
         "md" => ("M", 4),
         "html" | "xml" | "props" | "targets" | "xaml" | "svg" => ("<>", 3),
         "yml" | "yaml" | "toml" | "ini" | "config" | "env" | "editorconfig" | "gitignore" | "dockerignore" => ("=", 6),
         "ps1" | "sh" | "bat" | "py" => (">_", 2),
         "png" | "jpg" | "jpeg" | "webp" | "gif" | "ico" => ("im", 5),
         "dcproj" => ("dk", 4),
-        _ => return None,
-    })
+        e => return crate::language::of(e)?.1.icon,
+    };
+    Some((text.to_owned(), color))
 }
 
 /// A file's icon: a short label in the colour of its language.

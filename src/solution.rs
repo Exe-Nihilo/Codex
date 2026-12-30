@@ -1,7 +1,7 @@
 //! The solution view: projects and folders the way the solution file, not the
 //! disk, arranges them.
 
-use crate::{files, project::Kind};
+use crate::{files, language::Reader, project::Kind};
 use std::{
     collections::{HashMap, HashSet},
     fs,
@@ -216,11 +216,14 @@ impl Solution {
                 }
                 (name.clone(), v)
             }
-            Kind::Rust { manifest } => {
-                let mut v = vec![Item::Project(stem(root), manifest.clone())];
-                // Members of the workspace, and packages beside it.
-                let mut more = crate::cargo::members(root);
-                more.extend(files::children(root).into_iter().filter(|c| c.1).map(|c| c.0.join("Cargo.toml")).filter(|f| f.is_file()));
+            Kind::Plugin { plugin, file } => {
+                let mut v = vec![Item::Project(stem(root), file.clone())];
+                // Parts of the project, and other projects beside it.
+                let mut more = vec![];
+                if let Some(p) = &plugin.project {
+                    more = p.reader.map_or(vec![], |r| r.members(root));
+                    more.extend(files::children(root).into_iter().filter(|c| c.1).filter_map(|c| p.find(&c.0)));
+                }
                 more.sort();
                 more.dedup();
                 v.extend(more.into_iter().map(|f| Item::Project(stem(f.parent().unwrap_or(&f)), f)));
@@ -270,7 +273,8 @@ impl Solution {
     fn project(&self, file: &Path, depth: usize, open: &HashSet<PathBuf>, list: &mut dyn FnMut(&Path) -> Vec<(PathBuf, bool)>, out: &mut Vec<Row>) {
         let Some(dir) = file.parent() else { return };
         let ext = file.extension().unwrap_or_default().to_string_lossy().to_lowercase();
-        if matches!(ext.as_str(), "csproj" | "fsproj" | "toml") {
+        let plugin = crate::language::project_file(file);
+        if matches!(ext.as_str(), "csproj" | "fsproj") || plugin.as_ref().and_then(|p| p.project.as_ref()?.reader) == Some(Reader::Cargo) {
             let key = file.join(":dependencies");
             let on = open.contains(&key);
             out.push(Row { key: key.clone(), name: "Dependencies".into(), hint: String::new(), what: What::Dependencies, depth, open: Some(on) });
@@ -285,7 +289,7 @@ impl Solution {
         // nothing else need none.
         let list: &mut dyn FnMut(&Path) -> Vec<(PathBuf, bool)> = &mut |d: &Path| {
             let mut v = list(d);
-            if ext == "toml" {
+            if plugin.is_some() {
                 v.retain(|(p, dir)| !dir || !others.contains(p.as_path()) && !(others.iter().any(|o| o.starts_with(p)) && list(p).iter().all(|c| others.contains(c.0.as_path()))));
             }
             v

@@ -11,7 +11,7 @@ use crate::{
     home::{self, Home, Library, Naming},
     intel::Intel,
     json::Json,
-    lsp::{Kind, Want},
+    lsp::{self, Want},
     db::{Connection, Table},
     look::{self, icon_button},
     panels::{Changes, Data, Term},
@@ -42,7 +42,8 @@ use std::{
 pub enum Msg {
     Index(PathBuf, Vec<PathBuf>),
     Search(u64, Vec<Hit>),
-    Lsp(u64, Kind, Option<Json>),
+    /// From the server of the plugin with this id.
+    Lsp(u64, String, Option<Json>),
     Status(u64, Result<Status, String>),
     Vcs(u64, &'static str, Result<String, String>),
     Job(u64, runner::Event),
@@ -51,7 +52,7 @@ pub enum Msg {
     Results(u64, Result<Vec<Table>, String>),
     Survey(Vec<PathBuf>, HashMap<PathBuf, (String, String)>),
     Picked(Option<PathBuf>),
-    PickedFile(&'static str, Option<PathBuf>),
+    PickedFile(String, Option<PathBuf>),
     Plugin(plugins::Answer),
     Debug(u64, crate::debug::News),
     Updates(crate::updates::News),
@@ -286,7 +287,8 @@ pub struct App {
     pub popup: String,
     pub options: Option<Options>,
     pub updates: crate::updates::Updates,
-    pub plugins: Vec<Plugin>,
+    /// Those that are on.
+    pub plugins: Vec<Arc<Plugin>>,
     pub config_stamp: Option<std::time::SystemTime>,
     /// "Don't ask again", in a question that has it.
     remember: bool,
@@ -783,9 +785,7 @@ impl App {
             Cmd::PickBranch => self.pick_branch(),
             Cmd::Branch(b) => self.switch_branch(b),
             Cmd::RestartIntel => {
-                self.intel.servers.clear();
-                self.intel.off.clear();
-                self.session += 1;
+                self.restart_intel();
                 self.say("Restarting code intelligence");
             }
             Cmd::File(p) => {
@@ -802,7 +802,7 @@ impl App {
 
     fn saved(&mut self, id: u64) {
         if let Some(d) = self.docs.iter().find(|d| d.id == id)
-            && let Some(s) = Kind::of(d.lang).and_then(|k| self.intel.servers.get_mut(&k))
+            && let Some(s) = lsp::helper(d).and_then(|k| self.intel.servers.get_mut(&k))
         {
             s.saved(d);
         }
@@ -873,7 +873,7 @@ impl App {
                 Msg::Results(run, r) if run == self.data.run => (self.data.busy, self.data.results) = (false, r),
                 Msg::Survey(found, about) => self.surveyed(found, about),
                 Msg::Picked(Some(p)) => self.open_project(&p),
-                Msg::PickedFile(what, Some(p)) => self.picked_file(what, p),
+                Msg::PickedFile(what, Some(p)) => self.picked_file(&what, p),
                 Msg::Plugin(a) => self.plugin_done(a),
                 Msg::Updates(n) => self.update_news(n),
                 Msg::Debug(id, n) => self.debug_news(id, n),

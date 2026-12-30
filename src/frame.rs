@@ -811,8 +811,11 @@ fn row_icon(p: &egui::Painter, at: Pos2, row: &Row, t: &Theme) {
             p.rect_stroke(egui::Rect::from_center_size(at, vec2(18.0, 14.0)), 3.0, Stroke::new(1.0, t.ansi[4]), egui::StrokeKind::Inside);
             p.text(at, Align2::CENTER_CENTER, "U", egui::FontId::monospace(10.0), t.ansi[4]);
         }
-        What::Project if row.key.extension().is_some_and(|e| e == "toml") => look::file_icon(p, at, Path::new("a.rs"), t, true),
-        What::Project => look::file_icon(p, at, &row.key, t, true),
+        What::Project => {
+            // Cargo.toml and the like look like the language they are for.
+            let own = crate::language::project_file(&row.key).and_then(|p| Some(format!("a.{}", p.languages.first()?.ending)));
+            look::file_icon(p, at, own.as_deref().map_or(&row.key, Path::new), t, true)
+        }
         What::Dependencies => look::icon(p, at, 13.0, t.muted(), look::USAGES),
         What::Package => look::icon(p, at, 13.0, t.muted(), look::PACKAGE),
         What::File => look::file_icon(p, at, &row.key, t, false),
