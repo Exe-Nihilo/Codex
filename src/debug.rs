@@ -376,8 +376,12 @@ mod imp {
         BREAK
     }
     extern "system" fn on_process(p: P, _: u64, _: u64, base: u64, _: u32, _: *const u16, image: *const u16, _: u32, _: u32, _: u64, _: u64, _: u64) -> i32 {
+        // Always a stop, to get ready. Not one to show, breakpoints or not.
         // SAFETY: see `seen` and `read_wide`.
-        unsafe { seen(p).module(base, read_wide(image)) };
+        unsafe {
+            seen(p).module(base, read_wide(image));
+            *seen(p).why.borrow_mut() = Why::Module;
+        }
         BREAK
     }
     extern "system" fn on_exit(p: P, code: u32) -> i32 {
@@ -1011,6 +1015,12 @@ mod tests {
         }
     }
 
+    /// The engine takes one program at a time in each process.
+    fn alone() -> std::sync::MutexGuard<'static, ()> {
+        static ONE: Mutex<()> = Mutex::new(());
+        ONE.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     fn until<T>(rx: &Receiver<News>, mut f: impl FnMut(News) -> Option<T>) -> T {
         let start = Instant::now();
         loop {
@@ -1025,6 +1035,7 @@ mod tests {
 
     #[test]
     fn a_program_stops_at_a_breakpoint_and_goes_on() {
+        let _alone = alone();
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         let file = root.join("src/debug.rs");
         let line = include_str!("debug.rs").lines().position(|l| l.ends_with("// the breakpoint")).unwrap();
@@ -1057,5 +1068,24 @@ mod tests {
         assert_eq!(until(&rx, |n| if let News::Ended(c) = n { Some(c) } else { None }), Some(7));
         let said = said.lock().unwrap();
         assert!(said.contains("sum 42"), "{said}");
+    }
+
+    /// The stops while it starts are not ones to show.
+    #[test]
+    fn a_program_without_breakpoints_runs_through() {
+        let _alone = alone();
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let (tx, rx) = channel();
+        let args = ["--exact", "debug::tests::debugged", "--ignored", "--nocapture"].map(String::from).to_vec();
+        let start = Start::Run { program: std::env::current_exe().unwrap(), args, dir: root.clone(), env: vec![("GRIMOIRE_DEBUGGED".into(), "1".into())], keep: false };
+        let _d = Debugger::start(start, root, vec![], vec![], move |n| {
+            let _ = tx.send(n);
+        });
+        let code = until(&rx, |n| match n {
+            News::Paused { why, .. } => panic!("stopped: {why}"),
+            News::Ended(c) => Some(c),
+            _ => None,
+        });
+        assert_eq!(code, Some(7));
     }
 }

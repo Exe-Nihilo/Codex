@@ -257,6 +257,11 @@ impl App {
     /// Drawn from right to left.
     fn run_buttons(&mut self, ui: &mut Ui, t: &Theme, width: f32) {
         let running = self.running(&self.runs.picked);
+        let held = self.debug.session.as_ref().map(|s| s.paused());
+        // Only the button it was started with lights up. A build before debugging counts as debugging.
+        let debugging = self.jobs.iter().any(|j| j.pid.is_some() && Some(&j.root) == self.root.as_ref() && j.config.as_ref().is_some_and(|c| c.debug && c.name == self.runs.picked));
+        let plain = running && !debugging;
+        let debugging = debugging || (held.is_some() && !plain);
         let any = self.jobs.iter().any(|j| j.pid.is_some());
         let solid = |ui: &mut Ui, i: Icon, tip: &str, on: Option<egui::Color32>| {
             let (r, resp) = ui.allocate_exact_size(vec2(28.0, 26.0), Sense::click());
@@ -278,12 +283,11 @@ impl App {
         if solid(ui, Icon::Stop, &self.tip("Stop", "Stop"), any.then_some(t.red())).clicked() {
             self.run(Cmd::Stop);
         }
-        let held = self.debug.session.as_ref().map(|s| s.paused());
-        if solid(ui, look::BUG, &self.tip("Debug", "Debug"), held.is_some().then_some(t.green())).clicked() {
+        if solid(ui, look::BUG, &self.tip("Debug", "Debug"), debugging.then_some(t.green())).clicked() {
             self.run(if held.is_some() { Cmd::DebugPanel } else { Cmd::Debug });
         }
-        let tip = self.tip(if held == Some(true) { "Continue" } else if running { "Restart" } else { "Run" }, "Run or restart");
-        if solid(ui, if running && held != Some(true) { look::RERUN } else { Icon::Play }, &tip, running.then_some(t.green())).clicked() {
+        let tip = self.tip(if held == Some(true) { "Continue" } else if plain { "Restart" } else if running { "Run without the debugger" } else { "Run" }, "Run or restart");
+        if solid(ui, if plain && held != Some(true) { look::RERUN } else { Icon::Play }, &tip, plain.then_some(t.green())).clicked() {
             self.run(Cmd::Run);
         }
         ui.add_space(4.0);
