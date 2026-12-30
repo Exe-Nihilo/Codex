@@ -149,6 +149,7 @@ can't bring plugins with them.
 
 Two libraries: egui/eframe (window and text drawing) and ropey (text storage).
 Optional outside programs: clangd, csharp-ls, rust-analyzer, git, dv.
+clangd is found if it is on the PATH; otherwise choose it in Settings > Code help.
 
 For Rust, get rust-analyzer with `rustup component add rust-analyzer`. It checks
 in `target/rust-analyzer`, so it never holds up a build. Every program and example

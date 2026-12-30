@@ -70,7 +70,7 @@ impl Default for Config {
             font_size: 14.0,
             interface_size: 14.0,
             font: String::new(),
-            clangd: pick("E:/Programming/Tools/clangd_23.1.0/bin/clangd.exe", "clangd"),
+            clangd: pick("clangd.exe", "clangd"),
             csharp_ls: home().join(".dotnet/tools").join(pick("csharp-ls.exe", "csharp-ls")).to_string_lossy().into_owned(),
             rust_analyzer: pick("rust-analyzer.exe", "rust-analyzer"),
             shell: pick("powershell.exe", "bash"),
