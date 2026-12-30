@@ -38,8 +38,14 @@ pub struct Data {
     pub open: HashSet<usize>,
     pub filter: String,
     pub results: Result<Vec<Table>, String>,
+    /// The database those results are from.
+    pub from: String,
+    /// A query runs.
     pub busy: bool,
     pub run: u64,
+    /// The list of tables is on its way.
+    pub loading: bool,
+    pub schema_run: u64,
 }
 
 pub struct Term {
@@ -52,7 +58,7 @@ pub struct Term {
 
 impl Default for Data {
     fn default() -> Self {
-        Self { connections: vec![], active: 0, schema: vec![], open: HashSet::new(), filter: String::new(), results: Ok(vec![]), busy: false, run: 0 }
+        Self { connections: vec![], active: 0, schema: vec![], open: HashSet::new(), filter: String::new(), results: Ok(vec![]), from: String::new(), busy: false, run: 0, loading: false, schema_run: 0 }
     }
 }
 
@@ -567,23 +573,24 @@ impl App {
 
     pub fn load_connections(&mut self) {
         let Some(root) = self.root.clone() else { return };
-        self.data = Data::default();
+        // Counting on drops answers that were asked for before.
+        self.data = Data { run: self.data.run + 1, schema_run: self.data.schema_run + 1, ..Data::default() };
         self.data.connections = self.cfg.databases.iter().map(|(k, v)| db::connection(k, v, &root)).collect();
         self.data.connections.extend(db::discover(&root));
     }
 
     pub fn load_schema(&mut self) {
         let Some(c) = self.data.connections.get(self.data.active).cloned() else { return };
-        self.data.run += 1;
-        self.data.busy = true;
+        self.data.schema_run += 1;
+        self.data.loading = true;
         self.data.schema.clear();
         self.data.open.clear();
-        let run = self.data.run;
+        let run = self.data.schema_run;
         self.background(move || Msg::Schema(run, c.run(c.schema_query(), 50_000)));
     }
 
     pub fn schema_done(&mut self, r: Result<Vec<Table>, String>) {
-        self.data.busy = false;
+        self.data.loading = false;
         match r {
             Ok(tables) => {
                 for row in tables.into_iter().flat_map(|t| t.rows) {
@@ -606,35 +613,55 @@ impl App {
         let Some(sql) = self.doc().filter(|d| d.lang == Lang::Sql).map(|d| if d.selection().is_empty() { d.rope.to_string() } else { d.selected_text() }) else {
             return self.say("Open a .sql file or a query tab first");
         };
-        let Some(c) = self.data.connections.get(self.data.active) else { return self.say("Pick a database in the data panel first") };
+        let Some(c) = self.query_target() else { return self.say("Pick a database above the query first") };
         match db::risk(&sql, c.remote) {
-            Some(why) => self.ask = Some(Ask::Query(format!("{why}\n\nDatabase: {}", c.name), sql)),
-            None => self.send_query(sql),
+            Some(why) => self.ask = Some(Ask::Query(format!("{why}\n\nDatabase: {}", c.name), sql, c)),
+            None => self.send_query(sql, c),
         }
     }
 
-    pub fn send_query(&mut self, sql: String) {
-        let Some(c) = self.data.connections.get(self.data.active).cloned() else { return };
+    /// Where the tab in front runs its queries. One whose database is gone
+    /// has none, rather than another one.
+    fn query_target(&mut self) -> Option<Connection> {
+        match self.doc().and_then(|d| d.database.clone()) {
+            Some(c) => self.data.connections.contains(&c).then_some(c),
+            None => self.data.connections.get(self.data.active).cloned(),
+        }
+    }
+
+    pub fn send_query(&mut self, sql: String, c: Connection) {
         self.data.run += 1;
         self.data.busy = true;
+        self.data.from = c.name.clone();
         self.bottom = Some(Bottom::Results);
         let run = self.data.run;
         self.background(move || Msg::Results(run, c.query(&sql)));
     }
 
-    pub fn query_tab(&mut self, sql: &str) {
-        let id = match self.docs.iter().find(|d| d.path.is_none() && d.title == "query") {
-            Some(d) => d.id,
+    /// An empty tab for queries to the database chosen in the panel.
+    pub fn new_query(&mut self) {
+        let taken = |n: &str| self.docs.iter().any(|d| d.path.is_none() && d.title == n);
+        let title = std::iter::once("query".to_owned()).chain((2..).map(|n| format!("query {n}"))).find(|n| !taken(n)).unwrap_or_default();
+        let mut d = crate::doc::Doc::scratch(self.next_id, &title, "", Lang::Sql);
+        d.database = self.data.connections.get(self.data.active).cloned();
+        self.add(d);
+    }
+
+    /// Puts a query in a tab of that database, below what is there.
+    pub fn query_tab(&mut self, sql: &str, c: Option<Connection>) {
+        match self.docs.iter().find(|d| d.path.is_none() && d.lang == Lang::Sql && d.database == c).map(|d| d.id) {
+            Some(id) => self.show_doc(id),
             None => {
-                let d = crate::doc::Doc::scratch(self.next_id, "query", "", Lang::Sql);
-                self.add(d)
+                self.new_query();
+                if let Some(d) = self.doc() {
+                    d.database = c;
+                }
             }
-        };
-        self.show_doc(id);
+        }
         if let Some(d) = self.doc()
             && !sql.is_empty()
         {
-            // Added below what's there, and selected, so it's what runs.
+            // Selected, so it's what runs.
             let end = d.rope.len_chars();
             let text = if end == 0 { sql.to_owned() } else { format!("\n{sql}") };
             d.replace(end..end, &text);
@@ -643,12 +670,70 @@ impl App {
         }
     }
 
+    /// Above SQL: runs it, and says where.
+    pub fn query_bar(&mut self, ui: &mut Ui, t: &Theme) {
+        let Some(part) = self.doc().filter(|d| d.lang == Lang::Sql).map(|d| !d.selection().is_empty()) else { return };
+        let target = self.query_target();
+        let (mut pick, mut add) = (None, false);
+        ui.scope(|ui| {
+            // As high as the picker, so both are on one line.
+            ui.spacing_mut().interact_size.y = 26.0;
+            self.query_row(ui, t, part, target.as_ref(), &mut pick, &mut add);
+        });
+        if let Some(c) = pick {
+            if let Some(d) = self.doc() {
+                d.database = Some(c);
+            }
+            self.focus_editor = true;
+        }
+        if add {
+            self.open_options(crate::options::Page::Data);
+        }
+    }
+
+    fn query_row(&mut self, ui: &mut Ui, t: &Theme, part: bool, target: Option<&Connection>, pick: &mut Option<Connection>, add: &mut bool) {
+        ui.horizontal(|ui| {
+            let can = target.is_some() && !self.data.busy;
+            let tip = self.tip(if part { "Run the selected text" } else { "Run everything in this tab" }, "Run query");
+            if ui.add_enabled(can, egui::Button::new(RichText::new(if part { "Run selection" } else { "Run" }).color(t.green()))).on_hover_text(tip).clicked() {
+                self.run_query();
+            }
+            let name = target.map_or("Pick a database", |c| c.name.as_str());
+            let color = if target.is_some_and(|c| c.remote) { t.yellow() } else { t.muted() };
+            let r = look::drop(ui, t, Some((Icon::Database, color)), name);
+            egui::Popup::menu(&r).width(300.0).show(|ui| {
+                for c in &self.data.connections {
+                    let color = if c.remote { t.yellow() } else { t.muted() };
+                    if look::line(ui, t, Some((Icon::Database, color)), &c.name, if c.remote { "remote" } else { "" }, target == Some(c)).clicked() {
+                        *pick = Some(c.clone());
+                        ui.close();
+                    }
+                }
+                if !self.data.connections.is_empty() {
+                    ui.separator();
+                }
+                if look::line(ui, t, Some((look::ADD, t.muted())), "Add a database…", "", false).clicked() {
+                    *add = true;
+                    ui.close();
+                }
+            });
+            if self.data.busy {
+                ui.label(RichText::new("running...").color(t.yellow()));
+            }
+        });
+    }
+
     pub fn data_panel(&mut self, ui: &mut Ui, t: &Theme) {
         if self.data.connections.is_empty() {
-            ui.label(RichText::new("No databases found.\n\nGrimoire looks for ConnectionStrings in appsettings files. You can also add one under [databases] in the settings file.").color(t.muted()));
-            if ui.button("Open settings file").clicked() {
-                self.open_options(crate::options::Page::Data);
-            }
+            ui.label(RichText::new("No databases found.\n\nGrimoire looks for ConnectionStrings in appsettings files. You can also add one yourself: a SQLite file or a connection string.").color(t.muted()));
+            ui.horizontal(|ui| {
+                if ui.button("Add a database…").clicked() {
+                    self.open_options(crate::options::Page::Data);
+                }
+                if ui.button("New query").clicked() {
+                    self.new_query();
+                }
+            });
             return;
         }
         let mut pick = None;
@@ -661,15 +746,22 @@ impl App {
         if let Some(i) = pick {
             self.data.active = i;
             self.data.schema.clear();
+            // What is still on its way belongs to the other one.
+            self.data.schema_run += 1;
+            self.data.loading = false;
         }
         ui.horizontal(|ui| {
-            if ui.add_enabled(!self.data.busy, egui::Button::new("Connect")).clicked() {
+            ui.set_min_height(26.0);
+            if ui.add_enabled(!self.data.loading, egui::Button::new("Connect")).clicked() {
                 self.load_schema();
             }
             if ui.button("New query").clicked() {
-                self.query_tab("");
+                self.new_query();
             }
-            if self.data.busy {
+            if look::icon_button(ui, t, look::ADD, "Add a database", false, None).clicked() {
+                self.open_options(crate::options::Page::Data);
+            }
+            if self.data.loading {
                 ui.label(RichText::new("working...").color(t.yellow()));
             }
         });
@@ -705,10 +797,10 @@ impl App {
         {
             self.data.open.insert(i);
         }
-        if let (Some((s, table)), Some(c)) = (preview, self.data.connections.get(self.data.active)) {
+        if let (Some((s, table)), Some(c)) = (preview, self.data.connections.get(self.data.active).cloned()) {
             let sql = c.preview(&s, &table);
-            self.query_tab(&sql);
-            self.send_query(sql);
+            self.query_tab(&sql, Some(c.clone()));
+            self.send_query(sql, c);
         }
     }
 
@@ -783,12 +875,12 @@ impl App {
     }
 
     /// The name of a panel, and the button that hides it.
-    pub fn panel_head(&mut self, ui: &mut Ui, t: &Theme, name: &str, right: bool) {
+    pub fn panel_head(&mut self, ui: &mut Ui, t: &Theme, name: &str) {
         ui.horizontal(|ui| {
             ui.label(RichText::new(name).strong());
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if look::icon_button(ui, t, look::HIDE, "Hide", false, None).clicked() {
-                    if right { self.right = false } else { self.sidebar = false }
+                    self.sidebar = false;
                 }
             });
         });

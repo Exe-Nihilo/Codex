@@ -22,10 +22,17 @@ in a new one, or asks.
 - Top: menu, back and forward (also the mouse's side buttons), project, branch,
   build, run configuration, run, stop and the window's own buttons. The empty
   part moves the window.
-- Left strip: solution and commit; below them run, terminal, problems, search,
-  usages and query results. Right strip: databases.
+- Left strip: solution, commit and databases; below them run, terminal, problems,
+  search, usages and query results.
 - The solution shows `.sln`, `.slnx`, Unreal and Cargo projects. "Files" shows the
   folders as they are. Right-click for new, rename, delete (to the recycle bin).
+
+## Databases
+
+Pick one in the left panel. "Connect" lists its tables, a double-click on one shows
+its first 100 rows, and "New query" opens a tab for SQL. Above the SQL are the run
+button and the database that tab uses. Results come up in the bottom panel. What
+removes data, or changes it on another computer, asks first.
 
 ## Run configurations
 

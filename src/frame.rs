@@ -424,7 +424,7 @@ impl App {
     pub fn left_strip(&mut self, ui: &mut Ui, t: &Theme) {
         ui.spacing_mut().item_spacing.y = 4.0;
         ui.add_space(4.0);
-        for (s, i, tip) in [(Side::Files, look::FOLDER, self.tip("Solution and files", "Solution")), (Side::Changes, Icon::Commit, self.tip("Commit", "Commit"))] {
+        for (s, i, tip) in [(Side::Files, look::FOLDER, self.tip("Solution and files", "Solution")), (Side::Changes, Icon::Commit, self.tip("Commit", "Commit")), (Side::Data, Icon::Database, self.tip("Databases", "Databases"))] {
             let on = self.sidebar && self.side == s;
             let r = icon_button(ui, t, i, &tip, on, None);
             if s == Side::Changes && !self.changes.status.changes.is_empty() {
@@ -454,13 +454,6 @@ impl App {
                 }
             }
         });
-    }
-
-    pub fn right_strip(&mut self, ui: &mut Ui, t: &Theme) {
-        ui.add_space(4.0);
-        if icon_button(ui, t, Icon::Database, &self.tip("Databases", "Databases"), self.right, None).clicked() {
-            self.right = !self.right;
-        }
     }
 
     pub fn status_bar(&mut self, ui: &mut Ui, t: &Theme) {

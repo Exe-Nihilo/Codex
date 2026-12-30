@@ -311,12 +311,6 @@ impl App {
                 });
                 ui.add_space(14.0);
                 look::line(ui, t, Some((look::HOME, t.accent)), "Projects", "", true);
-                if look::line(ui, t, Some((look::THEME, t.muted())), "Theme", "", false).on_hover_text("The master theme of every app").clicked() {
-                    self.run(Cmd::PickTheme);
-                }
-                if look::line(ui, t, Some((look::SETTINGS, t.muted())), "Settings", "", false).clicked() {
-                    self.run(Cmd::Settings);
-                }
                 if let Some(r) = self.root.clone() {
                     ui.add_space(14.0);
                     look::head(ui, t, "  Open now");
@@ -335,6 +329,9 @@ impl App {
         ui.horizontal(|ui| {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.add_space(8.0);
+                if look::icon_button(ui, t, look::SETTINGS, &self.tip("Settings", "Settings"), false, None).clicked() {
+                    self.run(Cmd::Settings);
+                }
                 if ui.add(egui::Button::new(RichText::new("Open folder…").color(t.bg)).fill(t.accent)).clicked() {
                     self.run(Cmd::Browse);
                 }

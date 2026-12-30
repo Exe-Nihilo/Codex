@@ -11,7 +11,7 @@ use crate::{
     intel::Intel,
     json::Json,
     lsp::{Kind, Want},
-    db::Table,
+    db::{Connection, Table},
     look::{self, icon_button},
     panels::{Changes, Data, Term},
     keys,
@@ -112,6 +112,7 @@ pub enum Cmd {
     Task(Task),
     Terminal,
     NewTerminal,
+    NewQuery,
     RunQuery,
     PickBranch,
     Branch(String),
@@ -178,6 +179,7 @@ pub const MENUS: &[(&str, &[Entry])] = &[
             ("Stop", "Shift+F5", Cmd::Stop),
             ("Build and other tasks…", "Ctrl+F5", Cmd::PickTask),
             ("Edit configurations…", "", Cmd::EditRuns),
+            ("New query", "", Cmd::NewQuery),
             ("Run query", "Ctrl+Enter", Cmd::RunQuery),
         ],
     ),
@@ -202,7 +204,8 @@ pub enum Ask {
     Where(PathBuf),
     /// Closing while programs started here run.
     Running,
-    Query(String, String),
+    /// Why it asks, the query, and where it runs.
+    Query(String, String, Connection),
     CloseTab(u64),
     Quit,
     Overwrite(u64),
@@ -248,8 +251,6 @@ pub struct App {
     pub editing: Option<EditRuns>,
     /// Starts again as soon as it has stopped.
     pub again: Option<crate::run::Config>,
-    /// The panel at the right.
-    pub right: bool,
     pub nav: Vec<(PathBuf, usize)>,
     pub nav_at: usize,
     /// A menu that a script wants open.
@@ -356,7 +357,6 @@ impl App {
             runs: Runs::default(),
             editing: None,
             again: None,
-            right: false,
             nav: vec![],
             nav_at: 0,
             popup: String::new(),
@@ -687,7 +687,6 @@ impl App {
                 }
             }
             Cmd::Problems => self.bottom = Some(Bottom::Problems),
-            Cmd::Show(Side::Data) => self.right = true,
             Cmd::Show(s) => (self.side, self.sidebar) = (s, true),
             Cmd::Build => match self.tasks().into_iter().next() {
                 Some(t) => self.start(t),
@@ -716,6 +715,10 @@ impl App {
             Cmd::NewTerminal => {
                 self.new_terminal();
                 self.bottom = Some(Bottom::Terminal);
+            }
+            Cmd::NewQuery => {
+                self.at_home = false;
+                self.new_query();
             }
             Cmd::RunQuery => self.run_query(),
             Cmd::PickBranch => self.pick_branch(),
@@ -807,7 +810,7 @@ impl App {
                 Msg::Vcs(s, what, r) if s == self.session => self.vcs_done(what, r),
                 Msg::Job(id, e) => self.job_event(id, e),
                 Msg::Term(id, b) => self.term_output(id, &b),
-                Msg::Schema(run, r) if run == self.data.run => self.schema_done(r),
+                Msg::Schema(run, r) if run == self.data.schema_run => self.schema_done(r),
                 Msg::Results(run, r) if run == self.data.run => (self.data.busy, self.data.results) = (false, r),
                 Msg::Survey(found, about) => self.surveyed(found, about),
                 Msg::Picked(Some(p)) => self.open_project(&p),
@@ -971,7 +974,8 @@ impl App {
                     self.load_schema();
                 }
                 "sql" => {
-                    self.query_tab(arg);
+                    let c = self.data.connections.get(self.data.active).cloned();
+                    self.query_tab(arg, c);
                     self.run_query();
                 }
                 "terminal" => self.run(Cmd::Terminal),
@@ -1117,11 +1121,18 @@ impl App {
     fn editor(&mut self, ui: &mut Ui, t: &Theme) {
         self.tabs(ui, t);
         self.find_bar(ui, t);
+        self.query_bar(ui, t);
         let font = FontId::new(self.cfg.font_size, FontFamily::Monospace);
         self.wheel_zoom(ui);
         let c = &self.cfg;
         let view = editor::View { tab: c.tab_width, numbers: c.line_numbers, current_line: c.current_line, guides: c.indent_guides };
-        let focus = std::mem::take(&mut self.focus_editor) && self.palette.is_none() && self.ask.is_none() && self.options.is_none();
+        // A click beside the code takes the keyboard away from it in the same
+        // picture, so what was opened with one gets it in the next.
+        let clicked = ui.input(|i| i.pointer.any_click());
+        if clicked && self.focus_editor {
+            ui.ctx().request_repaint();
+        }
+        let focus = !clicked && std::mem::take(&mut self.focus_editor) && self.palette.is_none() && self.ask.is_none() && self.options.is_none();
         let find = self.find.clone().unwrap_or_default();
         let mut reload = false;
         let help = [("Go to file…", "Ctrl+P", "go to file"), ("All commands…", "Ctrl+Shift+P", "commands"), ("Settings…", "Ctrl+Alt+S", "settings")].map(|h| format!("{}  {}", self.keys_of(h.0, h.1), h.2)).join("\n\n");
@@ -1187,6 +1198,7 @@ impl App {
             let name = match which {
                 Bottom::Terminal => "Terminal",
                 Bottom::Output => "Run",
+                Bottom::Results if !self.data.from.is_empty() => &format!("Query results: {}", self.data.from),
                 Bottom::Results => "Query results",
                 Bottom::Search => "Find in project",
                 Bottom::Usages => "Usages",
@@ -1348,7 +1360,7 @@ impl App {
             Ask::Switch(_) => ("Some files have unsaved changes.".into(), "Save all and switch", "Discard changes and switch"),
             Ask::Where(p) => (format!("Where should {} open?", p.file_name().unwrap_or_default().to_string_lossy()), "This window", "New window"),
             Ask::Running => ("Programs you started here are still running.".into(), "Stop them and quit", ""),
-            Ask::Query(why, _) => (why.clone(), "Run it", "Don't run"),
+            Ask::Query(why, ..) => (why.clone(), "Run it", "Don't run"),
             Ask::CloseTab(id) => (format!("{} has unsaved changes.", title(self, *id)), "Save", "Discard changes"),
             Ask::Quit => ("Some files have unsaved changes.".into(), "Save all and quit", "Discard changes and quit"),
             Ask::Overwrite(id) => (format!("{} was changed by another program.", title(self, *id)), "Keep my version", "Load the disk version"),
@@ -1411,7 +1423,7 @@ impl App {
                 self.quit = true;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
-            (Some(1), Ask::Query(_, sql)) => self.send_query(sql),
+            (Some(1), Ask::Query(_, sql, c)) => self.send_query(sql, c),
             (Some(1), Ask::CloseTab(id)) => {
                 if self.save(id, false) {
                     self.close(id, false);
@@ -1549,7 +1561,6 @@ impl eframe::App for App {
         Panel::bottom("status").exact_size(22.0).frame(clear.inner_margin(Margin::symmetric(12, 0))).show_separator_line(false).show(ui, |ui| self.status_bar(ui, &t));
         let strip = clear.inner_margin(Margin::symmetric(5, 0));
         Panel::left("left strip").exact_size(38.0).frame(strip).resizable(false).show_separator_line(false).show(ui, |ui| self.left_strip(ui, &t));
-        Panel::right("right strip").exact_size(38.0).frame(strip).resizable(false).show_separator_line(false).show(ui, |ui| self.right_strip(ui, &t));
         if self.bottom != Some(Bottom::Terminal) {
             self.term_focused = false;
         }
@@ -1567,20 +1578,15 @@ impl eframe::App for App {
                     ui.set_min_size(ui.available_size());
                     match self.side {
                         Side::Changes => {
-                            self.panel_head(ui, &t, "Commit", false);
+                            self.panel_head(ui, &t, "Commit");
                             self.changes_panel(ui, &t);
                         }
-                        _ => self.solution_panel(ui, &t),
+                        Side::Data => {
+                            self.panel_head(ui, &t, "Databases");
+                            self.data_panel(ui, &t);
+                        }
+                        Side::Files => self.solution_panel(ui, &t),
                     }
-                });
-            });
-        }
-        if self.right {
-            Panel::right("data").default_size(300.0).size_range(160.0..=700.0).frame(clear).show_separator_line(false).show(ui, |ui| {
-                tile(ui, &t, false, |ui| {
-                    ui.set_min_size(ui.available_size());
-                    self.panel_head(ui, &t, "Databases", true);
-                    self.data_panel(ui, &t);
                 });
             });
         }

@@ -1,6 +1,9 @@
 //! A text document: contents, cursor, undo, and careful loading and saving.
 
-use crate::syntax::{Highlighter, Lang};
+use crate::{
+    db::Connection,
+    syntax::{Highlighter, Lang},
+};
 use ropey::Rope;
 use std::{
     fs, io,
@@ -46,6 +49,8 @@ pub struct Doc {
     pub readonly: Option<String>,
     pub version: i32,
     pub lang: Lang,
+    /// Where its queries run. None: the database chosen in the panel.
+    pub database: Option<Connection>,
     pub hl: Highlighter,
     pub diags: Vec<Diag>,
     pub disk_changed: bool,
@@ -108,6 +113,7 @@ impl Doc {
             readonly: None,
             version: 1,
             lang,
+            database: None,
             hl: Highlighter::default(),
             diags: vec![],
             disk_changed: false,
