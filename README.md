@@ -112,8 +112,15 @@ Once a day, when it starts, Grimoire looks for a newer release on GitHub and sho
 "Update to …" in the top bar. A click downloads it, checks its signature and puts it
 in place; what is open goes on, and the next start is the new version. Settings >
 Projects turns this off or looks at once. A Grimoire built from source is left alone.
-How to make a release is in the `common` repository; the public key goes into
-`src/updates.rs`.
+
+To make a release:
+
+1. Raise the version in `Cargo.toml`, commit it, and push it with a tag of the same
+   version: `git tag v0.2.0`, then `git push origin master v0.2.0`.
+2. GitHub tests and builds it and makes a draft under Releases. Download
+   `grimoire.exe` from there.
+3. `.\release.ps1 <the download>` signs it and writes `update.txt` next to it.
+4. Add `update.txt` to the draft and publish it.
 
 ## Plugins
 
