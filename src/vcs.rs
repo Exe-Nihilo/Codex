@@ -150,7 +150,10 @@ impl Vcs {
         if bytes[..bytes.len().min(8000)].contains(&0) {
             return Ok("Binary file".into());
         }
-        Ok(String::from_utf8_lossy(&bytes).lines().map(|l| format!("+{l}\n")).collect())
+        let text = String::from_utf8_lossy(&bytes);
+        // The name tells the language to colour it in.
+        let head = format!("--- /dev/null\n+++ b/{}\n@@ -0,0 +1,{} @@\n", c.path, text.lines().count());
+        Ok(text.lines().fold(head, |all, l| all + "+" + l + "\n"))
     }
 
     /// Commits exactly these changes. Anything else, staged or not, stays as it is.

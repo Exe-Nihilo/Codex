@@ -6,8 +6,9 @@ use eframe::egui::Color32;
 use ropey::Rope;
 use std::{ops::Range, path::Path};
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum Lang {
+    #[default]
     Plain,
     Cpp,
     CSharp,
@@ -33,6 +34,7 @@ pub enum Tok {
     Num,
     Comment,
     Punct,
+    /// The first character of a line in a diff. The editor tints such lines.
     Added,
     Removed,
     Hunk,
@@ -152,6 +154,18 @@ pub enum State {
 pub struct Highlighter {
     /// State at the start of each line that has been worked out so far.
     starts: Vec<State>,
+    /// The same for diffs, which hold two versions of a file.
+    diffs: Vec<DiffState>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct DiffState {
+    /// Language of the file the lines are from.
+    lang: Lang,
+    old: State,
+    new: State,
+    /// Lines of each version still to come in this hunk.
+    left: (usize, usize),
 }
 
 pub type Spans = Vec<(Range<usize>, Tok)>;
@@ -159,10 +173,14 @@ pub type Spans = Vec<(Range<usize>, Tok)>;
 impl Highlighter {
     pub fn invalidate(&mut self, line: usize) {
         self.starts.truncate(line + 1);
+        self.diffs.truncate(line + 1);
     }
 
     /// Colors for one line, as byte ranges covering all of `text`.
     pub fn line(&mut self, rope: &Rope, lang: Lang, line: usize, text: &str) -> Spans {
+        if lang == Lang::Diff {
+            return self.diff_line(rope, line, text);
+        }
         if self.starts.is_empty() {
             self.starts.push(State::Normal);
         }
@@ -174,6 +192,76 @@ impl Highlighter {
         }
         scan(lang, self.starts[line], text).0
     }
+
+    fn diff_line(&mut self, rope: &Rope, line: usize, text: &str) -> Spans {
+        if self.diffs.is_empty() {
+            self.diffs.push(DiffState::default());
+        }
+        while self.diffs.len() <= line {
+            let i = self.diffs.len() - 1;
+            let s = rope.line(i).to_string();
+            let mut next = scan_diff(self.diffs[i], s.trim_end_matches(['\n', '\r'])).1;
+            if next.lang == Lang::Razor && s.starts_with("@@") && starts_in_code(rope, i + 1, next.left.0 + next.left.1) {
+                // Deep enough that closing braces don't lead out of it.
+                (next.old, next.new) = (State::Code(1000), State::Code(1000));
+            }
+            self.diffs.push(next);
+        }
+        scan_diff(self.diffs[line], text).0
+    }
+}
+
+/// How many lines of both versions follow `@@ -1,2 +3,4 @@`.
+fn hunk(s: &str) -> Option<(usize, usize)> {
+    let mut parts = s.strip_prefix("@@ ")?.split(' ');
+    let mut count = |sign: char| parts.next()?.strip_prefix(sign)?.split(',').nth(1).map_or(Some(1), |n| n.parse().ok());
+    Some((count('-')?, count('+')?))
+}
+
+/// Guesses whether a hunk of a Razor file begins inside of a code block,
+/// as what came before it isn't in the diff.
+fn starts_in_code(rope: &Rope, from: usize, lines: usize) -> bool {
+    let first = rope.lines_at(from).take(lines).find_map(|l| {
+        let l = l.to_string();
+        let t = l.get(1..).unwrap_or("").trim();
+        (!t.is_empty()).then(|| t.to_owned())
+    });
+    first.is_some_and(|t| !t.starts_with(['<', '@']) && (t.ends_with([';', '{', '}']) || t.starts_with("//") || t.starts_with('[')))
+}
+
+fn scan_diff(mut d: DiffState, s: &str) -> (Spans, DiffState) {
+    let whole = |t| vec![(0..s.len(), t)];
+    if s.starts_with("@@") {
+        (d.old, d.new, d.left) = (State::Normal, State::Normal, hunk(s).unwrap_or_default());
+        return (whole(Tok::Hunk), d);
+    }
+    // Inside a hunk these are a removed "-- " or an added "++ ".
+    if d.left == (0, 0) && let Some(name) = s.strip_prefix("--- ").or(s.strip_prefix("+++ ")) {
+        let name = name.split('\t').next().unwrap_or("").trim().trim_matches('"');
+        if name != "/dev/null" {
+            d.lang = Lang::of(Path::new(name));
+        }
+        return (whole(Tok::Text), d);
+    }
+    let (sign, old, new) = match s.as_bytes().first() {
+        Some(b'+') => (Tok::Added, false, true),
+        Some(b'-') => (Tok::Removed, true, false),
+        Some(b' ') | None => (Tok::Text, true, true),
+        _ => return (whole(Tok::Text), d),
+    };
+    let code = s.get(1..).unwrap_or("");
+    let mut spans = vec![];
+    if old {
+        (spans, d.old) = scan(d.lang, d.old, code);
+        d.left.0 = d.left.0.saturating_sub(1);
+    }
+    if new {
+        (spans, d.new) = scan(d.lang, d.new, code);
+        d.left.1 = d.left.1.saturating_sub(1);
+    }
+    let mut out = vec![(0..s.len().min(1), sign)];
+    out.extend(spans.into_iter().map(|(r, t)| (r.start + 1..r.end + 1, t)).filter(|(r, _)| !r.is_empty()));
+    (out, d)
 }
 
 fn find(s: &str, from: usize, pat: &str) -> Option<usize> {
@@ -195,18 +283,9 @@ fn rust_end(s: &str, from: usize, st: State) -> Option<usize> {
 pub fn scan(lang: Lang, state: State, s: &str) -> (Spans, State) {
     let mut out: Spans = vec![];
     let whole = |t| vec![(0..s.len(), t)];
-    match lang {
-        Lang::Plain => return (whole(Tok::Text), State::Normal),
-        Lang::Diff => {
-            let t = match s.as_bytes().first() {
-                Some(b'+') => Tok::Added,
-                Some(b'-') => Tok::Removed,
-                Some(b'@') => Tok::Hunk,
-                _ => Tok::Text,
-            };
-            return (whole(t), State::Normal);
-        }
-        _ => {}
+    // Diffs have their own way, see `scan_diff`.
+    if matches!(lang, Lang::Plain | Lang::Diff) {
+        return (whole(Tok::Text), State::Normal);
     }
     let mut push = |r: Range<usize>, t: Tok| {
         if r.is_empty() {
@@ -452,6 +531,34 @@ mod tests {
         assert_eq!(at(2, "1"), Tok::Num);
         assert_eq!(at(5, "text"), Tok::Text);
         assert_eq!(at(5, "<p"), Tok::Keyword);
+    }
+
+    #[test]
+    fn diffs_keep_the_colours_of_their_language() {
+        let src = "diff --git a/q.sql b/q.sql\n--- a/q.sql\n+++ b/q.sql\n@@ -1,2 +1 @@\n--- note\n select 1\n\
+                   --- a/A.cs\n+++ b/A.cs\n@@ -5,3 +5,4 @@ class A\n-/* old\n+return 1;\n still\n+\n+é\n-*/ int b;\n\\ No newline at end of file\n\
+                   --- a/P.razor\n+++ /dev/null\n@@ -9,2 +9,0 @@\n-    }\n-    private int c;\n";
+        let rope = Rope::from_str(src);
+        let mut h = Highlighter::default();
+        let mut at = |line: usize, word: &str| {
+            let t = rope.line(line).to_string().trim_end_matches('\n').to_owned();
+            let i = t.find(word).unwrap();
+            let spans = h.line(&rope, Lang::Diff, line, &t);
+            assert_eq!(spans.iter().fold(0, |at, (r, _)| if r.start == at { r.end } else { usize::MAX }), t.len(), "{t:?}");
+            (spans[0].1, spans.into_iter().find(|(r, _)| r.contains(&i)).unwrap().1)
+        };
+        assert_eq!(at(2, "q"), (Tok::Text, Tok::Text));
+        assert_eq!(at(3, "1"), (Tok::Hunk, Tok::Hunk));
+        assert_eq!(at(4, "note"), (Tok::Removed, Tok::Comment));
+        assert_eq!(at(5, "select"), (Tok::Text, Tok::Keyword));
+        assert_eq!(at(6, "A"), (Tok::Text, Tok::Text));
+        assert_eq!(at(9, "old"), (Tok::Removed, Tok::Comment));
+        // The comment was only open in the old version.
+        assert_eq!(at(10, "return"), (Tok::Added, Tok::Keyword));
+        assert_eq!(at(12, "+"), (Tok::Added, Tok::Added));
+        assert_eq!(at(13, "é"), (Tok::Added, Tok::Text));
+        assert_eq!(at(14, "int"), (Tok::Removed, Tok::Keyword));
+        assert_eq!(at(20, "private"), (Tok::Removed, Tok::Keyword));
     }
 
     #[test]

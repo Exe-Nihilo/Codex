@@ -111,6 +111,14 @@ impl Theme {
     pub fn marked(&self) -> Color32 {
         if self.glass() { self.yellow().gamma_multiply(0.25) } else { mix(self.bg, self.yellow(), 0.3) }
     }
+    /// Behind the added and removed lines of a diff.
+    pub fn changed(&self, t: crate::syntax::Tok) -> Option<Color32> {
+        match t {
+            crate::syntax::Tok::Added => Some(self.green().gamma_multiply(0.2)),
+            crate::syntax::Tok::Removed => Some(self.red().gamma_multiply(0.2)),
+            _ => None,
+        }
+    }
     /// Kept faint so syntax colors stay readable on top of it.
     pub fn selected(&self) -> Color32 {
         mix(self.bg, self.selection, 0.35)

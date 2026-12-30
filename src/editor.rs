@@ -1,7 +1,11 @@
 //! The code editing widget. Only visible lines are laid out, so file size
 //! barely matters.
 
-use crate::{doc::Doc, syntax, theme::Theme};
+use crate::{
+    doc::Doc,
+    syntax::{self, Tok},
+    theme::Theme,
+};
 use eframe::egui::{
     self, Align2, Color32, CursorIcon, Event, EventFilter, FontId, Galley, ImeEvent, Key, Pos2, Rect, ScrollArea, Sense, Stroke, Ui, pos2,
     style::ScrollAnimation,
@@ -50,6 +54,8 @@ struct Line {
     /// Screen column of each character, plus one past the end.
     cols: Vec<usize>,
     pos: Pos2,
+    /// What it begins with, which tells changed lines in a diff.
+    begins: Option<Tok>,
 }
 
 impl Line {
@@ -72,6 +78,7 @@ fn layout(ui: &Ui, doc: &mut Doc, line: usize, pos: Pos2, font: &FontId, theme: 
     }
     let rope = doc.rope.clone(); // cheap: ropes share their contents
     let spans = doc.hl.line(&rope, doc.lang, line, &text);
+    let begins = spans.first().map(|s| s.1);
     let (mut job, mut cols, mut col) = (LayoutJob::default(), vec![], 0);
     job.wrap.max_width = f32::INFINITY;
     job.break_on_newline = false;
@@ -95,7 +102,7 @@ fn layout(ui: &Ui, doc: &mut Doc, line: usize, pos: Pos2, font: &FontId, theme: 
         job.append(&shown, 0.0, TextFormat::simple(font.clone(), syntax::color(theme, tok)));
     }
     cols.push(col);
-    Line { galley: ui.painter().layout_job(job), cols, pos }
+    Line { galley: ui.painter().layout_job(job), cols, pos, begins }
 }
 
 fn keys(ui: &Ui, doc: &mut Doc, page: usize, out: &mut Out) {
@@ -259,6 +266,12 @@ pub fn show(ui: &mut Ui, doc: &mut Doc, theme: &Theme, font: &FontId, marks: &[R
         let row_rect = |l: usize| Rect::from_min_size(pos2(clip.min.x, rect.min.y + l as f32 * row), vec2(clip.width(), row));
         if out.focused && view_.current_line {
             painter.rect_filled(row_rect(caret_line), theme.row_radius(), theme.hover());
+        }
+        // See-through, so that the current line stays visible below.
+        for (i, line) in shown.iter().enumerate() {
+            if let Some(color) = line.begins.and_then(|t| theme.changed(t)) {
+                painter.rect_filled(row_rect(first + i), 0.0, color);
+            }
         }
         if let Some((l, top)) = doc.gutter.at {
             painter.rect_filled(row_rect(l), theme.row_radius(), if top { theme.yellow() } else { theme.green() }.gamma_multiply(0.22));
@@ -453,6 +466,26 @@ mod tests {
         assert_eq!((press(&mut r, 12.0), r.doc.cursor, r.doc.selection().is_empty()), (Some(1), 0, true));
         assert_eq!(press(&mut r, 200.0), None);
         assert_eq!(r.doc.line_of(r.doc.cursor), 1);
+    }
+
+    #[test]
+    fn changed_lines_of_a_diff_are_tinted() {
+        let ctx = Context::default();
+        let mut doc = Doc::scratch(1, "t", "--- a/a.rs\n+++ b/a.rs\n@@ -1,2 +1,2 @@\n fn a() {}\n-let b;\n+let c;\n", Lang::Diff);
+        let theme = Theme::default();
+        let mut shapes = vec![];
+        for _ in 0..2 {
+            let input = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800.0, 400.0))), ..Default::default() };
+            let mut full = ctx.run_ui(input, |ui| {
+                show(ui, &mut doc, &theme, &FontId::monospace(14.0), &[], false, View { tab: 4, numbers: true, current_line: true, guides: true });
+            });
+            full.textures_delta.clear();
+            shapes = full.shapes;
+        }
+        let rows = |t: Tok| -> Vec<Rect> { shapes.iter().filter_map(|s| if let egui::Shape::Rect(r) = &s.shape { (Some(r.fill) == theme.changed(t)).then_some(r.rect) } else { None }).collect() };
+        let (red, green) = (rows(Tok::Removed), rows(Tok::Added));
+        assert_eq!((red.len(), green.len()), (1, 1));
+        assert!(red[0].width() > 700.0 && red[0].max.y == green[0].min.y);
     }
 
     #[test]
