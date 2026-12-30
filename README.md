@@ -1,6 +1,6 @@
 # Grimoire
 
-A small, themeable IDE for Unreal C++ and Blazor/.NET, written in Rust.
+A small, themeable IDE for Unreal C++, Blazor/.NET and Rust, written in Rust.
 
     cargo run --release -- E:\path\to\project
 
@@ -20,10 +20,10 @@ in a new one, or asks.
 ## Window
 
 - Top: menu, back and forward (also the mouse's side buttons), project, branch,
-  build, run configuration, run, stop and the window's own buttons. The empty
-  part moves the window.
-- Left strip: solution, commit and databases; below them run, terminal, problems,
-  search, usages and query results.
+  build, run configuration, run, debug, stop and the window's own buttons. The
+  empty part moves the window.
+- Left strip: solution, commit and databases; below them run, debug, terminal,
+  problems, search, usages and query results.
 - The solution shows `.sln`, `.slnx`, Unreal and Cargo projects. "Files" shows the
   folders as they are. Right-click for new, rename, delete (to the recycle bin).
 
@@ -42,6 +42,24 @@ arguments, folder, environment, a command to run first and a page to open once t
 program listens. Yours are saved in `~/.config/grimoire/runs.json`, never in the
 project.
 
+## Debugging
+
+For C++ (Unreal above all) and Rust, on Windows. Click left of a line number for a
+breakpoint, then press the bug button: it starts the chosen configuration and stops
+there. The debug panel shows the threads, the calls that led there and the
+variables; click a call to see its variables, or hold the mouse over a name in the
+code. "Attach to a program" debugs one that already runs, such as an open Unreal
+editor. Stopping lets that one go on; a program Grimoire started ends.
+
+- It uses the debugger that is part of Windows and the symbols your build left. It
+  downloads nothing.
+- Unreal's own types read well through the engine's `Unreal.natvis`. A Development
+  build leaves out some variables ("not available here"); DebugGame shows them all.
+- Breakpoints move along with your edits and are saved in
+  `~/.config/grimoire/breakpoints.json`, never in the project.
+- One program at a time. No conditions on breakpoints, no changing of values, and
+  no .NET, Docker or tests yet.
+
 ## Shortcuts
 
 These are the usual ones. Settings > Shortcuts changes them: click the keys and
@@ -55,12 +73,16 @@ press new ones.
 | F12, Shift+F12, F2 | definition, usages, rename |
 | Alt+O | switch header and source |
 | F5, Shift+F5 | run or restart, stop |
+| Alt+F5, Ctrl+Alt+P | debug, attach to a program |
+| F9, Ctrl+Shift+F9 | breakpoint, remove all breakpoints |
+| F5, Ctrl+Alt+F5 | while debugging: continue, pause |
+| F10, F11, Shift+F11 | step over, into, out |
 | Ctrl+Shift+B, Ctrl+F5 | build, pick another task |
 | Alt+Left, Alt+Right | back, forward |
 | Alt+L | show this file in the solution |
 | Ctrl+Enter | run SQL (selection or whole tab) |
 | Alt+1, Alt+2 | left panel, bottom panel |
-| Alt+3, Alt+4 | problems, run output |
+| Alt+3, Alt+4, Alt+5 | problems, run output, debug |
 | Alt+F, Alt+C, Alt+D, Alt+T | solution, changes, databases, terminal |
 | Ctrl+Shift+T | change the master theme |
 | Ctrl+Alt+S | settings |
@@ -116,10 +138,13 @@ can't bring plugins with them.
 ## Third-party code
 
 Two libraries: egui/eframe (window and text drawing) and ropey (text storage).
-Optional outside programs: clangd, csharp-ls, git, dv.
+Optional outside programs: clangd, csharp-ls, rust-analyzer, git, dv.
+
+For Rust, get rust-analyzer with `rustup component add rust-analyzer`. It checks
+in `target/rust-analyzer`, so it never holds up a build. Every program and example
+of a workspace gets a run configuration.
 
 Razor files get coloring and build errors, but no completion or navigation yet.
-There is no debugger yet.
 
 C++ intelligence reads the compiler settings your last normal Unreal build left
 in `Intermediate`, so build once first. It never writes to the project.

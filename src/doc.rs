@@ -54,6 +54,11 @@ pub struct Doc {
     pub hl: Highlighter,
     pub diags: Vec<Diag>,
     pub disk_changed: bool,
+    /// Breakpoints and where a debugged program stands, for the next picture.
+    pub gutter: crate::editor::Gutter,
+    /// Lines that came and went: where, whether from its start, how many went
+    /// and how many came. Whoever keeps lines of this file takes them.
+    pub shifts: Vec<(usize, bool, usize, usize)>,
     /// Longest line so far, for horizontal scrolling. 0 = not measured yet.
     pub widest: usize,
     crlf: bool,
@@ -117,6 +122,8 @@ impl Doc {
             hl: Highlighter::default(),
             diags: vec![],
             disk_changed: false,
+            gutter: Default::default(),
+            shifts: vec![],
             widest: 0,
             crlf: false,
             bom: false,
@@ -339,7 +346,14 @@ impl Doc {
     }
 
     fn apply(&mut self, e: &Edit) {
-        self.hl.invalidate(self.rope.char_to_line(e.at));
+        let at = self.rope.char_to_line(e.at);
+        self.hl.invalidate(at);
+        let ends = |s: &str| s.matches('\n').count();
+        let (gone, new) = (ends(&e.removed), ends(&e.inserted));
+        // Everything at once is a file read again: nobody knows what moved.
+        if gone + new > 0 && e.removed.len() < self.rope.len_bytes() {
+            self.shifts.push((at, self.rope.line_to_char(at) == e.at, gone, new));
+        }
         self.rope.remove(e.at..e.at + e.removed.chars().count());
         self.rope.insert(e.at, &e.inserted);
         // Only the edited lines can have become the longest.

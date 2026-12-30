@@ -3,6 +3,7 @@
 use crate::{
     frame::HEADER,
     config::{self, Config},
+    debug::Order,
     doc::Doc,
     editor,
     files::{self, Hit},
@@ -52,6 +53,7 @@ pub enum Msg {
     Picked(Option<PathBuf>),
     PickedFile(&'static str, Option<PathBuf>),
     Plugin(plugins::Answer),
+    Debug(u64, crate::debug::News),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -69,6 +71,7 @@ pub enum Bottom {
     Search,
     Usages,
     Problems,
+    Debug,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -100,6 +103,18 @@ pub enum Cmd {
     /// The chosen run configuration. Restarts it if it runs.
     Run,
     Stop,
+    /// The chosen configuration, under the debugger.
+    Debug,
+    /// Chooses a program that runs already.
+    Attach,
+    AttachTo(u32, String),
+    Pause,
+    StepOver,
+    StepInto,
+    StepOut,
+    Breakpoint,
+    ClearPoints,
+    DebugPanel,
     EditRuns,
     Output,
     Home,
@@ -154,6 +169,7 @@ pub const MENUS: &[(&str, &[Entry])] = &[
             ("Bottom panel", "Alt+2", Cmd::ToggleBottom),
             ("Problems", "Alt+3", Cmd::Problems),
             ("Run output", "Alt+4", Cmd::Output),
+            ("Debug panel", "Alt+5", Cmd::DebugPanel),
             ("Terminal", "Alt+T", Cmd::Terminal),
             ("New terminal", "", Cmd::NewTerminal),
             ("Master theme…", "Ctrl+Shift+T", Cmd::PickTheme),
@@ -176,7 +192,15 @@ pub const MENUS: &[(&str, &[Entry])] = &[
         &[
             ("Build", "Ctrl+Shift+B", Cmd::Build),
             ("Run or restart", "F5", Cmd::Run),
+            ("Debug", "Alt+F5", Cmd::Debug),
             ("Stop", "Shift+F5", Cmd::Stop),
+            ("Debug a running program…", "Ctrl+Alt+P", Cmd::Attach),
+            ("Breakpoint", "F9", Cmd::Breakpoint),
+            ("Remove all breakpoints", "Ctrl+Shift+F9", Cmd::ClearPoints),
+            ("Step over", "F10", Cmd::StepOver),
+            ("Step into", "F11", Cmd::StepInto),
+            ("Step out", "Shift+F11", Cmd::StepOut),
+            ("Pause", "Ctrl+Alt+F5", Cmd::Pause),
             ("Build and other tasks…", "Ctrl+F5", Cmd::PickTask),
             ("Edit configurations…", "", Cmd::EditRuns),
             ("New query", "", Cmd::NewQuery),
@@ -247,6 +271,7 @@ pub struct App {
     /// The left panel shows folders as they are on disk.
     pub plain_files: bool,
     pub scroll_to: Option<PathBuf>,
+    pub debug: crate::debugging::Debugging,
     pub runs: Runs,
     pub editing: Option<EditRuns>,
     /// Starts again as soon as it has stopped.
@@ -354,6 +379,7 @@ impl App {
             solution_at: Instant::now(),
             plain_files: false,
             scroll_to: None,
+            debug: Default::default(),
             runs: Runs::default(),
             editing: None,
             again: None,
@@ -447,6 +473,7 @@ impl App {
         self.solution = Solution::read(&self.project, &dir);
         self.open_dirs.insert(dir.clone());
         self.find_runs();
+        self.load_points();
         self.opened(&dir);
         self.changes = Changes { vcs: vcs::Vcs::detect(&dir), ..Default::default() };
         self.term = None;
@@ -697,7 +724,23 @@ impl App {
                 self.open_palette("Run a project task", items);
             }
             Cmd::Task(t) => self.start(t),
+            // Goes on, if the debugger holds a program.
+            Cmd::Run if self.debug.session.as_ref().is_some_and(|s| s.paused()) => self.step(Order::Go),
             Cmd::Run => self.run_picked(),
+            Cmd::Debug => self.debug_picked(),
+            Cmd::Attach => self.pick_program(),
+            Cmd::AttachTo(pid, name) => self.attach(pid, &name),
+            Cmd::Pause => self.step(Order::Pause),
+            Cmd::StepOver => self.step(Order::Over),
+            Cmd::StepInto => self.step(Order::Into),
+            Cmd::StepOut => self.step(Order::Out),
+            Cmd::Breakpoint => {
+                if let Some(l) = self.doc().map(|d| d.line_of(d.cursor)) {
+                    self.toggle_point(l);
+                }
+            }
+            Cmd::ClearPoints => self.clear_points(),
+            Cmd::DebugPanel => self.bottom = Some(Bottom::Debug),
             Cmd::Stop => self.stop_job(),
             Cmd::EditRuns => self.edit_runs(),
             Cmd::Output => self.bottom = Some(Bottom::Output),
@@ -816,6 +859,7 @@ impl App {
                 Msg::Picked(Some(p)) => self.open_project(&p),
                 Msg::PickedFile(what, Some(p)) => self.picked_file(what, p),
                 Msg::Plugin(a) => self.plugin_done(a),
+                Msg::Debug(id, n) => self.debug_news(id, n),
                 _ => {}
             }
         }
@@ -1157,12 +1201,18 @@ impl App {
             self.marks = (key, hits);
         }
         let marks = std::mem::take(&mut self.marks.1);
+        self.follow_edits();
+        let gutter = self.gutter();
         let Some(d) = self.docs.iter_mut().find(|d| Some(d.id) == self.active) else { return };
+        d.gutter = gutter;
         let before = d.version;
         let out = editor::show(ui, d, t, &font, &marks, focus, view);
         self.marks.1 = marks;
         if d.version != before {
             self.last_edit = Instant::now();
+        }
+        if let Some(l) = out.point {
+            self.toggle_point(l);
         }
         if let Some(c) = out.typed {
             self.typed(c);
@@ -1203,6 +1253,7 @@ impl App {
                 Bottom::Search => "Find in project",
                 Bottom::Usages => "Usages",
                 Bottom::Problems => "Problems",
+                Bottom::Debug => "Debug",
             };
             ui.label(RichText::new(name).strong());
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1226,6 +1277,7 @@ impl App {
                 self.usages = hits;
             }
             Bottom::Problems => self.problems(ui, t),
+            Bottom::Debug => self.debug_panel(ui, t),
         }
     }
 
@@ -1455,9 +1507,10 @@ impl Drop for App {
         if !self.at_home {
             self.keep_tabs();
         }
-        for pid in self.jobs.iter().filter(|j| !j.keep).filter_map(|j| j.pid) {
+        for pid in self.jobs.iter().filter(|j| !j.keep && !self.debugged(j.id)).filter_map(|j| j.pid) {
             runner::stop(pid);
         }
+        self.leave_debugged();
     }
 }
 

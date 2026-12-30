@@ -99,6 +99,7 @@ impl Lang {
         match self {
             Self::Cpp => "cpp",
             Self::CSharp => "csharp",
+            Self::Rust => "rust",
             Self::Razor => "aspnetcorerazor",
             _ => "plaintext",
         }
@@ -108,7 +109,7 @@ impl Lang {
         match self {
             Self::Cpp => " alignas alignof auto bool break case catch char class const constexpr const_cast continue decltype default delete do double dynamic_cast else enum explicit extern false final float for friend goto if inline int long mutable namespace new noexcept nullptr operator override private protected public reinterpret_cast requires return short signed sizeof static static_assert static_cast struct switch template this throw true try typedef typeid typename union unsigned using virtual void volatile while concept co_await co_return co_yield int8 int16 int32 int64 uint8 uint16 uint32 uint64 TEXT ",
             Self::CSharp | Self::Razor => " abstract as async await base bool break byte case catch char checked class const continue decimal default delegate do double else enum event explicit extern false finally fixed float for foreach get global if implicit in init int interface internal is lock long nameof namespace new not null object operator or and out override params partial private protected public readonly record ref required return sbyte sealed set short sizeof static string struct switch this throw true try typeof uint ulong unchecked unsafe ushort using value var virtual void volatile when where while with yield page inject inherits implements layout code rendermode attribute typeparam bind key ",
-            Self::Rust => " as async await break const continue crate dyn else enum extern false fn for if impl in let loop match mod move mut pub ref return self Self static struct super trait true type unsafe use where while bool char str u8 u16 u32 u64 usize i8 i16 i32 i64 isize f32 f64 ",
+            Self::Rust => " as async await break const continue crate dyn else enum extern false fn for if impl in let loop match mod move mut pub ref return self Self static struct super trait true type unsafe use where while bool char str u8 u16 u32 u64 u128 usize i8 i16 i32 i64 i128 isize f32 f64 ",
             Self::Sql => " add all alter and as asc begin between by case cast check column commit constraint create cross database declare default delete desc distinct drop else end exec exists foreign from full group having identity if in index inner insert into is join key left like not null offset on or order outer over partition primary procedure references right rollback select set table then top transaction union unique update use values view when where with int bigint bit varchar nvarchar datetime2 decimal uniqueidentifier limit ",
             Self::Json => " true false null const let var function return if else for while import export from new class property readonly signal undefined ",
             Self::Script => " if else elif fi for foreach in do done while case esac function return param def class import from as try except catch finally with not and or True False None echo set export local ",
@@ -142,6 +143,9 @@ pub enum State {
     Tag,
     Code(u16),
     CodeBlock(u16),
+    /// A Rust string, and a raw one with this many # around it.
+    RustStr,
+    RustRaw(u8),
 }
 
 #[derive(Default)]
@@ -176,6 +180,18 @@ fn find(s: &str, from: usize, pat: &str) -> Option<usize> {
     s[from..].find(pat).map(|i| from + i + pat.len())
 }
 
+/// Where a Rust string ends whose inside starts at `from`.
+fn rust_end(s: &str, from: usize, st: State) -> Option<usize> {
+    if let State::RustRaw(n) = st {
+        return find(s, from, &format!("\"{}", "#".repeat(n as usize)));
+    }
+    let (b, mut i) = (s.as_bytes(), from);
+    while i < b.len() && b[i] != b'"' {
+        i += if b[i] == b'\\' { 2 } else { 1 };
+    }
+    (i < b.len()).then_some(i + 1)
+}
+
 pub fn scan(lang: Lang, state: State, s: &str) -> (Spans, State) {
     let mut out: Spans = vec![];
     let whole = |t| vec![(0..s.len(), t)];
@@ -207,6 +223,13 @@ pub fn scan(lang: Lang, state: State, s: &str) -> (Spans, State) {
     let first = s.len() - s.trim_start().len();
 
     while i < s.len() {
+        if let State::RustStr | State::RustRaw(_) = st {
+            let end = rust_end(s, i, st);
+            push(i..end.unwrap_or(s.len()), Tok::Str);
+            let Some(end) = end else { return (out, st) };
+            (i, st) = (end, State::Normal);
+            continue;
+        }
         // Finish anything left open by earlier lines.
         let close = match st {
             State::Block if markup => Some(if s[i..].contains("*@") && !s[i..].contains("-->") { "*@" } else { "-->" }),
@@ -310,8 +333,21 @@ pub fn scan(lang: Lang, state: State, s: &str) -> (Spans, State) {
             }
             continue;
         }
+        if lang == Lang::Rust && matches!(c, '"' | 'r' | 'b') {
+            // "text", r"C:\", r#"say "hi""# and the same with b.
+            let raw = rest.strip_prefix('b').unwrap_or(rest).strip_prefix('r').map(|r| r.len() - r.trim_start_matches('#').len());
+            let start = match raw {
+                Some(n) if n < 256 => (i + rest.find('r').unwrap_or(0) + 1 + n, State::RustRaw(n as u8)),
+                _ => (i, State::RustStr),
+            };
+            if b.get(start.0) == Some(&b'"') {
+                push(i..start.0 + 1, Tok::Str);
+                (i, st) = (start.0 + 1, start.1);
+                continue;
+            }
+        }
         // A lone ' is a Rust lifetime or a C++ digit separator, not a string.
-        let lifetime = c == '\'' && lang == Lang::Rust && b.get(i + 2) != Some(&b'\'') && b.get(i + 1) != Some(&b'\\');
+        let lifetime = c == '\'' && lang == Lang::Rust && rest.chars().nth(2) != Some('\'') && b.get(i + 1) != Some(&b'\\');
         if (c == '"' || c == '\'' || (c == '`' && lang == Lang::Json)) && !lifetime {
             let verbatim = i > 0 && b[i - 1] == b'@';
             let mut j = i + 1;
@@ -327,7 +363,11 @@ pub fn scan(lang: Lang, state: State, s: &str) -> (Spans, State) {
             continue;
         }
         if c.is_ascii_digit() {
-            let len = rest.find(|c: char| !(c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '\'')).unwrap_or(rest.len());
+            let mut len = rest.find(|c: char| !(c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '\'')).unwrap_or(rest.len());
+            // In `pair.0.len()` and `0..n` the point isn't part of the number.
+            if lang == Lang::Rust && let Some(p) = rest[..len].find('.').filter(|p| (i > 0 && b[i - 1] == b'.') || !b.get(i + p + 1).is_some_and(u8::is_ascii_digit)) {
+                len = p;
+            }
             push(i..i + len, Tok::Num);
             i += len;
             continue;
@@ -388,6 +428,16 @@ mod tests {
     }
 
     #[test]
+    fn rust_strings_and_lifetimes() {
+        for (s, word, want) in [("let p = r\"C:\\\"; done", "done", Tok::Text), ("r#\"say \"hi\" x\"# + 1", "hi", Tok::Str), ("r#\"say \"hi\"\"# + 1", "1", Tok::Num), ("fn f<'a>(x: &'a str)", "str", Tok::Keyword), ("let c = 'é'; done", "done", Tok::Text), ("br\"\\\" done", "done", Tok::Text), ("raw + bits", "bits", Tok::Text), ("a.0.len()", "len", Tok::Func), ("0..n", "n", Tok::Text), ("1.5e3", "5e3", Tok::Num)] {
+            assert_eq!(tok(Lang::Rust, s, word), want, "{s}");
+        }
+        assert_eq!(scan(Lang::Rust, State::Normal, "a(\"one \\").1, State::RustStr);
+        assert_eq!(scan(Lang::Rust, State::RustStr, "two\", 3)").1, State::Normal);
+        assert_eq!(scan(Lang::Rust, State::Normal, "r##\"a\"#").1, State::RustRaw(2));
+    }
+
+    #[test]
     fn razor_switches_between_markup_and_code() {
         let src = "<Card Title=\"x\">@Name</Card>\n@code {\n    private int count = 1;\n    void F() { }\n}\n<p>text</p>";
         let rope = Rope::from_str(src);
@@ -406,7 +456,7 @@ mod tests {
 
     #[test]
     fn spans_always_cover_the_line_exactly() {
-        let bits = ["\"", "'", "\\", "/*", "*/", "//", "é", "🙂", "<", ">", "@", "@*", "*@", "{", "}", "#", " ", "a", "1", "\"\"\"", "<!--", "-->", "=", "A", "@code", "/>"];
+        let bits = ["\"", "'", "\\", "/*", "*/", "//", "é", "🙂", "<", ">", "@", "@*", "*@", "{", "}", "#", " ", "a", "1", "\"\"\"", "<!--", "-->", "=", "A", "@code", "/>", "r#", "b"];
         let langs = [Lang::Cpp, Lang::CSharp, Lang::Razor, Lang::Markup, Lang::Css, Lang::Json, Lang::Ini, Lang::Sql, Lang::Rust, Lang::Script];
         let mut seed = 7u64;
         let mut r = |n: usize| {

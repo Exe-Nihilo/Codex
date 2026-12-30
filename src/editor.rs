@@ -21,8 +21,21 @@ pub struct View {
     pub guides: bool,
 }
 
+/// What stands left of the line numbers.
+#[derive(Clone, Default)]
+pub struct Gutter {
+    /// Whether this file can have breakpoints.
+    pub on: bool,
+    /// Their lines, and whether the program knows them.
+    pub points: Vec<(usize, bool)>,
+    /// Where the program stands, and whether that is the innermost function.
+    pub at: Option<(usize, bool)>,
+}
+
 #[derive(Default)]
 pub struct Out {
+    /// A click beside this line.
+    pub point: Option<usize>,
     pub focused: bool,
     pub clicked: bool,
     /// Ctrl+click position.
@@ -180,7 +193,7 @@ pub fn show(ui: &mut Ui, doc: &mut Doc, theme: &Theme, font: &FontId, marks: &[R
         doc.measure();
     }
     let lines = doc.rope.len_lines();
-    let gutter = if !view_.numbers { cw * 1.5 } else { (lines.to_string().len().max(3) as f32 + 3.0) * cw };
+    let gutter = if !view_.numbers { cw * if doc.gutter.on { 3.0 } else { 1.5 } } else { (lines.to_string().len().max(3) as f32 + 3.0) * cw };
 
     ScrollArea::both().id_salt(("scroll", doc.id)).auto_shrink(false).show_viewport(ui, |ui, view| {
         let size = vec2((gutter + ((doc.widest + if view_.tab > 4 { 40 } else { 0 }).min(MAX_LINE) + 8) as f32 * cw).max(view.width()), (lines as f32 * row + view.height() * 0.5).max(view.height()));
@@ -203,9 +216,16 @@ pub fn show(ui: &mut Ui, doc: &mut Doc, theme: &Theme, font: &FontId, marks: &[R
 
         // Mouse
         let ctrl = ui.input(|i| i.modifiers.command);
+        let left_edge = if doc.gutter.on { clip.min.x + gutter - cw } else { f32::MIN };
+        let beside = |p: Pos2| p.x < left_edge;
+        let from_beside = ui.input(|i| i.pointer.press_origin()).is_some_and(beside);
         if let Some(p) = resp.interact_pointer_pos() {
             let at = hit(doc, p);
-            if resp.triple_clicked() {
+            if from_beside || beside(p) && !resp.dragged() {
+                if ui.input(|i| i.pointer.primary_pressed()) {
+                    out.point = Some(((p.y - rect.min.y) / row) as usize).filter(|l| *l < lines);
+                }
+            } else if resp.triple_clicked() {
                 doc.select(doc.rope.line_to_char(doc.line_of(at))..doc.line_end(doc.line_of(at)));
             } else if resp.double_clicked() {
                 doc.select(doc.word_at(at));
@@ -221,8 +241,9 @@ pub fn show(ui: &mut Ui, doc: &mut Doc, theme: &Theme, font: &FontId, marks: &[R
                 doc.set_cursor(at, true);
             }
         }
+        let near = resp.hover_pos().filter(|p| beside(*p)).map(|p| ((p.y - rect.min.y) / row) as usize);
         if let Some(p) = resp.hover_pos() {
-            ui.ctx().set_cursor_icon(if ctrl { CursorIcon::PointingHand } else { CursorIcon::Text });
+            ui.ctx().set_cursor_icon(if ctrl || near.is_some() { CursorIcon::PointingHand } else { CursorIcon::Text });
             let l = ((p.y - rect.min.y) / row) as usize;
             if p.x > clip.min.x + gutter && (first..last).contains(&l) && p.x < shown[l - first].x(usize::MAX) {
                 out.hover = Some((hit(doc, p), p));
@@ -238,6 +259,9 @@ pub fn show(ui: &mut Ui, doc: &mut Doc, theme: &Theme, font: &FontId, marks: &[R
         let row_rect = |l: usize| Rect::from_min_size(pos2(clip.min.x, rect.min.y + l as f32 * row), vec2(clip.width(), row));
         if out.focused && view_.current_line {
             painter.rect_filled(row_rect(caret_line), theme.row_radius(), theme.hover());
+        }
+        if let Some((l, top)) = doc.gutter.at {
+            painter.rect_filled(row_rect(l), theme.row_radius(), if top { theme.yellow() } else { theme.green() }.gamma_multiply(0.22));
         }
         // Line numbers stay put while scrolling sideways, so text ends there.
         let numbers = Rect::from_min_size(clip.min, vec2(gutter - cw, clip.height()));
@@ -308,6 +332,18 @@ pub fn show(ui: &mut Ui, doc: &mut Doc, theme: &Theme, font: &FontId, marks: &[R
         out.caret = Some(caret);
 
         let painter = ui.painter_at(clip);
+        let dot = |l: usize| pos2(clip.min.x + cw * 0.9, row_rect(l).center().y);
+        let size = (cw * 0.55).max(4.0);
+        if let Some(l) = near.filter(|l| *l < lines && !doc.gutter.points.iter().any(|p| p.0 == *l)) {
+            painter.circle_filled(dot(l), size, theme.red().gamma_multiply(0.35));
+        }
+        for (l, known) in doc.gutter.points.iter().filter(|p| (first..last).contains(&p.0)) {
+            if *known { painter.circle_filled(dot(*l), size, theme.red()) } else { painter.circle_stroke(dot(*l), size - 0.75, Stroke::new(1.5, theme.red())) };
+        }
+        if let Some((l, top)) = doc.gutter.at.filter(|a| (first..last).contains(&a.0)) {
+            let (c, s) = (dot(l), size * 0.8);
+            painter.add(egui::Shape::convex_polygon(vec![c + vec2(-s * 0.6, -s), c + vec2(s, 0.0), c + vec2(-s * 0.6, s)], if top { theme.yellow() } else { theme.green() }, Stroke::new(1.0, theme.bg)));
+        }
         for l in (first..last).filter(|_| view_.numbers) {
             let worst = doc.diags.iter().filter(|d| d.start.0 == l).map(|d| d.severity).min();
             let color = match worst {
@@ -397,6 +433,26 @@ mod tests {
         r.mouse(target, true);
         r.mouse(target, false);
         assert_eq!((r.doc.cursor, r.doc.anchor), (5, 5));
+    }
+
+    #[test]
+    fn a_click_beside_the_code_is_for_breakpoints() {
+        let mut r = Rig::new("a\nb\nc\n");
+        r.doc.set_cursor(3, false);
+        let y = r.frame(vec![], false).caret.unwrap().center().y;
+        let press = |r: &mut Rig, x: f32| {
+            let pos = pos2(x, y);
+            let out = r.frame(vec![Event::PointerMoved(pos), Event::PointerButton { pos, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE }], false);
+            r.mouse(pos2(x + 60.0, y), false);
+            out.point
+        };
+        r.doc.set_cursor(0, false);
+        assert_eq!(press(&mut r, 12.0), None);
+        r.doc.gutter.on = true;
+        r.doc.set_cursor(0, false);
+        assert_eq!((press(&mut r, 12.0), r.doc.cursor, r.doc.selection().is_empty()), (Some(1), 0, true));
+        assert_eq!(press(&mut r, 200.0), None);
+        assert_eq!(r.doc.line_of(r.doc.cursor), 1);
     }
 
     #[test]

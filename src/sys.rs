@@ -87,6 +87,54 @@ mod imp {
         }
     }
 
+    #[repr(C)]
+    struct PROCESSENTRY32W {
+        size: u32,
+        usage: u32,
+        pid: u32,
+        heap: usize,
+        module: u32,
+        threads: u32,
+        parent: u32,
+        priority: i32,
+        flags: u32,
+        name: [u16; 260],
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateToolhelp32Snapshot(what: u32, pid: u32) -> HANDLE;
+        fn Process32FirstW(h: HANDLE, e: *mut PROCESSENTRY32W) -> BOOL;
+        fn Process32NextW(h: HANDLE, e: *mut PROCESSENTRY32W) -> BOOL;
+        fn ProcessIdToSessionId(pid: u32, session: *mut u32) -> BOOL;
+    }
+
+    /// The other programs of whoever is signed in, without Windows' services.
+    pub fn programs() -> Vec<(u32, String)> {
+        let session = |pid| {
+            let mut s = u32::MAX;
+            // SAFETY: a place for one number.
+            unsafe { ProcessIdToSessionId(pid, &mut s) };
+            s
+        };
+        let (own, mut v) = (std::process::id(), vec![]);
+        // SAFETY: the entry knows its size, and the list is closed once.
+        unsafe {
+            let list = CreateToolhelp32Snapshot(2, 0);
+            let mut e: PROCESSENTRY32W = zeroed();
+            e.size = size_of::<PROCESSENTRY32W>() as u32;
+            let mut more = Process32FirstW(list, &mut e);
+            while more != 0 {
+                if e.pid != own && session(e.pid) == session(own) {
+                    let n = e.name.iter().position(|c| *c == 0).unwrap_or(0);
+                    v.push((e.pid, String::from_utf16_lossy(&e.name[..n])));
+                }
+                more = Process32NextW(list, &mut e);
+            }
+            CloseHandle(list);
+        }
+        v
+    }
+
     /// Moves a file or folder to the recycle bin.
     pub fn recycle(path: &Path) -> bool {
         // The list of names ends with an empty one.
@@ -230,6 +278,8 @@ mod imp {
         data: *mut c_void,
         size: usize,
     }
+    // `debug` asks it for another function.
+    #[allow(clashing_extern_declarations)]
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn GetModuleHandleW(name: *const u16) -> HANDLE;
@@ -646,6 +696,9 @@ mod imp {
     }
     pub fn pick_file() -> Option<std::path::PathBuf> {
         None
+    }
+    pub fn programs() -> Vec<(u32, String)> {
+        vec![]
     }
     pub fn recycle(_: &Path) -> bool {
         false

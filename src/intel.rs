@@ -5,6 +5,7 @@ use crate::{
     app::{App, Bottom, Msg, same},
     doc::Diag,
     files::Hit,
+    json::{Json, obj},
     lsp::{self, Kind, Popup, Server, Want},
     project,
     theme::Theme,
@@ -16,6 +17,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+const NO_RUST: &str = "Rust code help needs rust-analyzer. Get it with \"rustup component add rust-analyzer\", then use \"Restart code intelligence\".";
+
 #[derive(Default)]
 pub struct Intel {
     pub servers: HashMap<Kind, Server>,
@@ -23,7 +26,7 @@ pub struct Intel {
     pub off: HashMap<Kind, String>,
     pub popup: Option<Popup>,
     /// Text, screen position, and the document position it belongs to.
-    hover: Option<(String, Pos2, usize)>,
+    pub hover: Option<(String, Pos2, usize)>,
     hover_at: Option<(usize, Pos2, Instant, bool)>,
     pub diags: HashMap<PathBuf, Vec<Diag>>,
     pub rename: Option<String>,
@@ -46,6 +49,7 @@ impl App {
         // Unreal's .sln is for C++, so C# support would only waste memory there.
         let wanted = match (&self.project, kind) {
             (project::Kind::DotNet { .. }, Kind::CSharp) => self.cfg.csharp,
+            (project::Kind::Rust { .. }, Kind::Rust) => self.cfg.rust,
             (_, Kind::Cpp) => self.cfg.cpp,
             _ => false,
         };
@@ -82,6 +86,7 @@ impl App {
                     }
                     (self.cfg.csharp_ls.clone(), a)
                 }
+                Kind::Rust => (self.cfg.rust_analyzer.clone(), vec![]),
             };
             if exe.trim().is_empty() {
                 self.intel.off.insert(kind, "off".into());
@@ -92,12 +97,15 @@ impl App {
                 let _ = tx.send(Msg::Lsp(session, kind, m));
                 ctx.request_repaint();
             };
-            match Server::start(&exe, &args, &root, deliver) {
+            // Its checks get a folder of their own in `target`. Otherwise they
+            // and a build would wait for each other.
+            let options = if kind == Kind::Rust { obj([("cargo", obj([("targetDir", true.into())]))]) } else { Json::Null };
+            match Server::start(&exe, &args, &root, options, deliver) {
                 Ok(s) => {
                     self.intel.servers.insert(kind, s);
                 }
                 Err(e) => {
-                    self.error(format!("Can't start {exe}: {e}"));
+                    self.error(if kind == Kind::Rust { NO_RUST.into() } else { format!("Can't start {exe}: {e}") });
                     self.intel.off.insert(kind, "not found".into());
                     return;
                 }
@@ -140,7 +148,12 @@ impl App {
 
     pub fn intel_message(&mut self, kind: Kind, m: Option<crate::json::Json>) {
         let Some(m) = m else {
-            self.intel.servers.remove(&kind);
+            let ready = self.intel.servers.remove(&kind).is_some_and(|s| s.ready);
+            if kind == Kind::Rust && !ready {
+                // rustup has a stand-in for it that only says it isn't there.
+                self.intel.off.insert(kind, "not installed".into());
+                return self.error(NO_RUST);
+            }
             self.intel.off.insert(kind, "stopped".into());
             self.error(format!("The {kind:?} language server stopped. Use \"Restart code intelligence\" to try again."));
             return;
@@ -283,6 +296,13 @@ impl App {
         }
     }
 
+    /// Asks what the code under the mouse is.
+    pub fn hover_code(&mut self, at: usize) {
+        if let Some(id) = self.active.filter(|_| self.cfg.hover_info) {
+            self.ask(Want::Hover { doc: id, at }, at, "");
+        }
+    }
+
     pub fn intel_ui(&mut self, ctx: &egui::Context, t: &Theme, out: &crate::editor::Out) {
         // Hover: a diagnostic if there is one, otherwise ask the server.
         // Errors are always explained.
@@ -294,7 +314,8 @@ impl App {
                     let Some(d) = self.doc() else { return };
                     let found: Vec<_> = d.diags.iter().filter(|x| (d.from_lsp(x.start)..=d.from_lsp(x.end)).contains(&at)).map(|x| x.message.clone()).collect();
                     let id = d.id;
-                    if found.is_empty() && !info {
+                    if found.is_empty() && self.hover_value(at, pos) {
+                    } else if found.is_empty() && !info {
                     } else if found.is_empty() {
                         self.ask(Want::Hover { doc: id, at }, at, "");
                     } else {
@@ -373,7 +394,11 @@ impl App {
         let Some(kind) = self.doc().and_then(|d| Kind::of(d.lang)) else { return String::new() };
         let text = self.server().map(|s| s.status.clone()).or_else(|| self.intel.off.get(&kind).cloned()).unwrap_or_default();
         let short: String = text.chars().take(40).collect();
-        if short.is_empty() { short } else { format!("{}: {short}", if kind == Kind::Cpp { "c++" } else { "c#" }) }
+        if short.is_empty() { short } else { format!("{}: {short}", match kind {
+            Kind::Cpp => "c++",
+            Kind::CSharp => "c#",
+            Kind::Rust => "rust",
+        }) }
     }
 
     pub fn rename_ui(&mut self, ctx: &egui::Context, t: &Theme) {

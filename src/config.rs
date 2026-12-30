@@ -27,6 +27,7 @@ pub struct Config {
     pub font: String,
     pub clangd: String,
     pub csharp_ls: String,
+    pub rust_analyzer: String,
     pub shell: String,
     pub unreal_configuration: String,
     /// name -> SQLite file path or ODBC connection string.
@@ -50,6 +51,7 @@ pub struct Config {
     pub hover_info: bool,
     pub cpp: bool,
     pub csharp: bool,
+    pub rust: bool,
     /// Shortcuts that aren't the usual ones, by command. Empty = none.
     pub keys: BTreeMap<String, String>,
     /// Plugins that are on, by the name of their folder.
@@ -68,6 +70,7 @@ impl Default for Config {
             font: String::new(),
             clangd: pick("E:/Programming/Tools/clangd_23.1.0/bin/clangd.exe", "clangd"),
             csharp_ls: home().join(".dotnet/tools").join(pick("csharp-ls.exe", "csharp-ls")).to_string_lossy().into_owned(),
+            rust_analyzer: pick("rust-analyzer.exe", "rust-analyzer"),
             shell: pick("powershell.exe", "bash"),
             unreal_configuration: "DebugGame".into(),
             databases: BTreeMap::new(),
@@ -87,6 +90,7 @@ impl Default for Config {
             hover_info: true,
             cpp: true,
             csharp: true,
+            rust: true,
             keys: BTreeMap::new(),
             plugins: vec![],
         }
@@ -121,6 +125,7 @@ impl Config {
                 ("", "font") => c.font = value,
                 ("", "clangd") => c.clangd = value,
                 ("", "csharp_ls") => c.csharp_ls = value,
+                ("", "rust_analyzer") => c.rust_analyzer = value,
                 ("", "shell") => c.shell = value,
                 ("", "unreal_configuration") => c.unreal_configuration = value,
                 ("", _) => {
@@ -136,7 +141,7 @@ impl Config {
         Ok(c)
     }
 
-    fn switches(&mut self) -> [(&'static str, &mut bool); 13] {
+    fn switches(&mut self) -> [(&'static str, &mut bool); 14] {
         [
             ("reopen_files", &mut self.reopen_files),
             ("ask_before_stopping_programs", &mut self.ask_running),
@@ -151,13 +156,14 @@ impl Config {
             ("info_under_mouse", &mut self.hover_info),
             ("cpp_intelligence", &mut self.cpp),
             ("csharp_intelligence", &mut self.csharp),
+            ("rust_intelligence", &mut self.rust),
         ]
     }
 
     /// (section, key, value as written) of everything.
     fn entries(&self) -> Vec<(&'static str, String, String)> {
         let mut v = vec![("", "font_size".to_owned(), self.font_size.to_string()), ("", "interface_size".into(), self.interface_size.to_string())];
-        for (k, s) in [("font", &self.font), ("open_projects_in", &self.open_in), ("start_with", &self.start), ("clangd", &self.clangd), ("csharp_ls", &self.csharp_ls), ("shell", &self.shell), ("unreal_configuration", &self.unreal_configuration)] {
+        for (k, s) in [("font", &self.font), ("open_projects_in", &self.open_in), ("start_with", &self.start), ("clangd", &self.clangd), ("csharp_ls", &self.csharp_ls), ("rust_analyzer", &self.rust_analyzer), ("shell", &self.shell), ("unreal_configuration", &self.unreal_configuration)] {
             v.push(("", k.into(), quote(s)));
         }
         v.push(("", "tab_width".into(), self.tab_width.to_string()));

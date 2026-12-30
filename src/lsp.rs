@@ -1,4 +1,5 @@
-//! Talks to language servers (clangd for C++, csharp-ls for C#).
+//! Talks to language servers (clangd for C++, csharp-ls for C#,
+//! rust-analyzer for Rust).
 
 use crate::{
     doc::{Diag, Doc},
@@ -19,6 +20,7 @@ use std::{
 pub enum Kind {
     Cpp,
     CSharp,
+    Rust,
 }
 
 impl Kind {
@@ -26,6 +28,7 @@ impl Kind {
         match lang {
             Lang::Cpp => Some(Self::Cpp),
             Lang::CSharp => Some(Self::CSharp),
+            Lang::Rust => Some(Self::Rust),
             // csharp-ls misreads .razor files as plain C# and reports false errors.
             _ => None,
         }
@@ -202,7 +205,7 @@ pub fn items(j: &Json) -> Vec<Item> {
 
 impl Server {
     /// `deliver` gets each message, then `None` when the server stops.
-    pub fn start(exe: &str, args: &[String], root: &Path, deliver: impl Fn(Option<Json>) + Send + 'static) -> std::io::Result<Self> {
+    pub fn start(exe: &str, args: &[String], root: &Path, options: Json, deliver: impl Fn(Option<Json>) + Send + 'static) -> std::io::Result<Self> {
         let mut child = project::command(exe).args(args).current_dir(root).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn()?;
         let (mut stdin, stdout) = (child.stdin.take().unwrap(), child.stdout.take().unwrap());
         let (tx, rx) = channel::<String>();
@@ -239,7 +242,7 @@ impl Server {
         ]);
         let uri = to_uri(root);
         let folder = obj([("uri", uri.as_str().into()), ("name", "project".into())]);
-        let params = obj([("processId", (std::process::id() as usize).into()), ("rootUri", uri.into()), ("workspaceFolders", Json::Arr(vec![folder])), ("capabilities", caps)]);
+        let params = obj([("processId", (std::process::id() as usize).into()), ("rootUri", uri.into()), ("workspaceFolders", Json::Arr(vec![folder])), ("capabilities", caps), ("initializationOptions", options)]);
         let id = s.next;
         s.next += 1;
         s.pending.insert(id, Want::Init);
@@ -365,6 +368,8 @@ impl Server {
 
 impl Drop for Server {
     fn drop(&mut self) {
+        // rustup's rust-analyzer is a small program that starts the real one.
+        crate::runner::stop(self.child.id());
         let _ = self.child.kill();
         let _ = self.child.wait();
     }

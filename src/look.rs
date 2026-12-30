@@ -16,6 +16,10 @@ pub enum Icon {
     Stop,
     Play,
     Target,
+    Dot,
+    StepOver,
+    StepInto,
+    StepOut,
 }
 
 pub const MENU: Icon = Icon::Glyph('\u{E700}');
@@ -23,6 +27,8 @@ pub const BACK: Icon = Icon::Glyph('\u{E72B}');
 pub const FORWARD: Icon = Icon::Glyph('\u{E72A}');
 pub const FOLDER: Icon = Icon::Glyph('\u{E8B7}');
 pub const BUILD: Icon = Icon::Glyph('\u{E90F}');
+pub const BUG: Icon = Icon::Glyph('\u{EBE8}');
+pub const PAUSE: Icon = Icon::Glyph('\u{E769}');
 pub const RERUN: Icon = Icon::Glyph('\u{E72C}');
 pub const SEARCH: Icon = Icon::Glyph('\u{E721}');
 pub const SETTINGS: Icon = Icon::Glyph('\u{E713}');
@@ -87,6 +93,21 @@ pub fn icon(p: &Painter, at: Pos2, size: f32, color: Color32, icon: Icon) {
             for (x, y) in [(1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)] {
                 p.line_segment([to(x * 5.0, y * 5.0), to(x * 7.5, y * 7.5)], line);
             }
+        }
+        Icon::Dot => {
+            p.circle_filled(at, 4.5 * u, color);
+        }
+        // An arrow over, down to or up from a dot.
+        Icon::StepOver => {
+            p.circle_filled(to(0.0, 4.5), 2.0 * u, color);
+            p.add(Shape::line((0..=10).map(|n| std::f32::consts::PI * (1.0 + n as f32 / 10.0)).map(|a| to(6.0 * a.cos(), 1.0 + 6.0 * a.sin())).collect(), line));
+            p.add(Shape::line(vec![to(2.8, -1.2), to(6.0, 1.4), to(7.6, -2.2)], line));
+        }
+        Icon::StepInto | Icon::StepOut => {
+            let (tip, way) = if icon == Icon::StepInto { (2.0, 1.0) } else { (-7.0, -1.0) };
+            p.circle_filled(to(0.0, 5.5), 2.0 * u, color);
+            p.line_segment([to(0.0, -7.0), to(0.0, 2.0)], line);
+            p.add(Shape::line(vec![to(-3.5, tip - 3.5 * way), to(0.0, tip), to(3.5, tip - 3.5 * way)], line));
         }
         Icon::Play => {
             p.add(Shape::closed_line(vec![to(-4.0, -5.5), to(5.5, 0.0), to(-4.0, 5.5)], line));

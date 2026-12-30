@@ -218,7 +218,7 @@ impl App {
         if old.interface_size != c.interface_size {
             self.live.theme.apply(&self.ctx, c.interface_size);
         }
-        let tools = |c: &Config| (c.clangd.clone(), c.csharp_ls.clone(), c.cpp, c.csharp);
+        let tools = |c: &Config| (c.clangd.clone(), c.csharp_ls.clone(), c.rust_analyzer.clone(), c.cpp, c.csharp, c.rust);
         let (tools, data, builds, plugins) = (tools(&old) != tools(c), old.databases != c.databases, old.unreal_configuration != c.unreal_configuration, old.plugins != c.plugins);
         if tools {
             self.run(Cmd::RestartIntel);
@@ -366,6 +366,7 @@ impl App {
             "font" => o.draft.font = p,
             "clangd" => o.draft.clangd = p,
             "csharp-ls" => o.draft.csharp_ls = p,
+            "rust-analyzer" => o.draft.rust_analyzer = p,
             "shell" => o.draft.shell = p,
             "database" => {
                 if o.database.0.is_empty() {
@@ -451,6 +452,8 @@ impl App {
                 f.text(ui, "clangd", "The program behind it", &mut c.clangd, "clangd.exe", Some(&mut pick("clangd")));
                 f.switch(ui, "C#", "The same through csharp-ls, for .NET solutions", &mut c.csharp);
                 f.text(ui, "csharp-ls", "The program behind it", &mut c.csharp_ls, "csharp-ls.exe", Some(&mut pick("csharp-ls")));
+                f.switch(ui, "Rust", "The same through rust-analyzer, for Cargo projects", &mut c.rust);
+                f.text(ui, "rust-analyzer", "Comes with \"rustup component add rust-analyzer\"", &mut c.rust_analyzer, "rust-analyzer.exe", Some(&mut pick("rust-analyzer")));
             }
             Page::Build => {
                 f.choice(ui, "Unreal configuration", "What \"Build\" makes of an Unreal project", &mut c.unreal_configuration, &["DebugGame", "Development", "Debug", "Test", "Shipping"].map(|n| (n, n)));

@@ -141,7 +141,19 @@ impl Kind {
             Self::Rust { manifest } => {
                 let s = manifest.display().to_string();
                 let cargo = |name: &str, args: &[&str]| task(name.into(), "cargo".into(), args.iter().map(|a| (*a).to_owned()).chain(["--manifest-path".into(), s.clone()]).collect());
-                vec![cargo("Build", &["build", "--workspace"]), cargo("Run", &["run"]), cargo("Run optimised", &["run", "--release"]), cargo("All tests", &["test", "--workspace"])]
+                let mut v = vec![cargo("Build", &["build", "--workspace"])];
+                let programs = crate::cargo::programs(root);
+                for p in &programs {
+                    // Most projects have one program, so its name says nothing new.
+                    let name = if programs.iter().filter(|p| p.kind == "--bin").count() == 1 && p.kind == "--bin" { "Run".to_owned() } else { format!("Run {}", p.name) };
+                    let args = ["run", "-p", &p.package, p.kind, &p.name];
+                    v.push(cargo(&name, &args));
+                    if p.kind == "--bin" {
+                        v.push(cargo(&format!("{name} optimised"), &[&args[..], &["--release"]].concat()));
+                    }
+                }
+                v.extend([cargo("All tests", &["test", "--workspace"]), cargo("Check", &["check", "--workspace", "--all-targets"]), cargo("Clippy", &["clippy", "--workspace", "--all-targets"])]);
+                v
             }
             _ => vec![],
         }

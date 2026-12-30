@@ -1,7 +1,10 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod app;
+mod cargo;
 mod config;
 mod db;
+mod debug;
+mod debugging;
 mod doc;
 mod editor;
 mod files;

@@ -52,9 +52,24 @@ pub fn parse(raw: &str) -> Line {
     let low = text.to_lowercase();
     let has = |w: &str| low.contains(&format!("{w}:")) || low.contains(&format!("{w} "));
     let severity = if low.contains(": error") || low.contains(": fatal error") || (low.trim_start().starts_with("error") && has("error")) || low.starts_with("fail:") || low.starts_with("crit:") || low.starts_with("unhandled exception") { 1 } else if low.contains(": warning") || low.starts_with("warn:") { 2 } else { 0 };
-    let link = (severity > 0).then(|| link(&text)).flatten().or_else(|| frame(&text));
+    // rustc and cargo start with the kind; the place comes on a line below.
+    let severity = match severity {
+        0 if low.starts_with("error[") || low.starts_with("error:") || (low.starts_with("thread '") && low.contains("' panicked at") || low.contains(") panicked at ")) => 1,
+        0 if low.starts_with("warning:") => 2,
+        n => n,
+    };
+    let link = rust(&text).or_else(|| (severity > 0).then(|| link(&text)).flatten()).or_else(|| frame(&text));
     let url = text.find("http://").or(text.find("https://")).map(|i| text[i..].split(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | ')')).next().unwrap_or("").trim_end_matches(['.', ',']).to_owned());
     Line { text, severity, link, url, note: false }
+}
+
+/// `  --> src\main.rs:3:9` and `thread 'main' panicked at src\main.rs:3:9:`.
+fn rust(text: &str) -> Option<(PathBuf, usize, usize)> {
+    let t = text.trim_start();
+    let place = t.strip_prefix("--> ").or_else(|| t.strip_prefix("::: ")).or_else(|| t.strip_prefix("thread '")?.split_once(" panicked at ").map(|p| p.1.trim_end_matches(':')))?;
+    let mut parts = place.rsplitn(3, ':');
+    let (col, line, path) = (parts.next()?.parse::<usize>().ok()?, parts.next()?.parse::<usize>().ok()?, parts.next()?);
+    Some((path.into(), line.max(1) - 1, col.max(1) - 1))
 }
 
 /// `at Page.Load() in C:\Web\Page.cs:line 12`, as .NET writes it.
@@ -161,6 +176,17 @@ mod tests {
         let l = parse("\u{1b}[31mfail\u{1b}[0m: X see https://localhost:7189.");
         assert_eq!((l.severity, l.text.as_str(), l.url.as_deref()), (1, "fail: X see https://localhost:7189.", Some("https://localhost:7189")));
         assert_eq!(parse("LINK : fatal error LNK1104: cannot open").link, None);
+        let l = parse(r"error[E0063]: missing field `right` in initializer of `app::App`");
+        assert_eq!((l.severity, l.link), (1, None));
+        assert_eq!((parse("error: could not compile `x`").severity, parse("warning: unused variable: `x`").severity), (1, 2));
+        let l = parse(r"   --> src\app.rs:323:23");
+        assert_eq!((l.severity, l.link), (0, Some((r"src\app.rs".into(), 322, 22))));
+        assert_eq!(parse(r"  ::: E:\lib\a.rs:4:1").link, Some((r"E:\lib\a.rs".into(), 3, 0)));
+        for s in ["thread 'main' panicked at src/main.rs:2:5:", "thread 'a::b' (1234) panicked at src/main.rs:2:5:"] {
+            let l = parse(s);
+            assert_eq!((l.severity, l.link), (1, Some(("src/main.rs".into(), 1, 4))), "{s}");
+        }
+        parse("--> :");
         parse("): error");
         parse("é(: error (é): error: ");
     }

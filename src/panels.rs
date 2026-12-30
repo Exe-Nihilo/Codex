@@ -233,8 +233,11 @@ impl App {
 
     pub fn run_config(&mut self, c: Config) {
         let Some(root) = self.root.clone() else { return };
-        if let Some(j) = self.jobs.iter().find(|j| j.pid.is_some() && j.root == root && j.config.as_ref().is_some_and(|o| o.name == c.name)) {
-            let id = j.id;
+        let running = self.jobs.iter().find(|j| j.pid.is_some() && j.root == root && j.config.as_ref().is_some_and(|o| o.name == c.name)).map(|j| j.id);
+        if c.debug && self.debug.session.is_some() && !running.is_some_and(|id| self.debugged(id)) {
+            return self.error("Only one program can be debugged at a time");
+        }
+        if let Some(id) = running {
             self.stop_one(id);
             self.again = Some(c);
             return;
@@ -261,8 +264,10 @@ impl App {
             ctx.request_repaint();
         };
         lines.push(runner::note(&format!("> {} {}", task.program.display(), crate::run::join(&task.args))));
-        let started = runner::start(&task, &root, emit);
-        if task.keep && started.is_ok() {
+        // The debugger starts it below and tells its number later.
+        let debug = then.is_none() && config.as_ref().is_some_and(|c| c.debug);
+        let started = if debug { Ok(0) } else { runner::start(&task, &root, emit) };
+        if task.keep && started.is_ok() && !debug {
             lines.push(runner::note("It runs on its own. Its output is not shown here."));
         }
         // A program that isn't there is worth a line in the tab as well.
@@ -276,13 +281,16 @@ impl App {
         };
         // `dotnet watch` opens the page itself.
         let page = config.as_ref().filter(|c| then.is_none() && !c.args.starts_with("watch")).map_or(String::new(), |c| c.url.trim().to_owned());
-        let job = Job { id, name: task.name, lines, pid, started: Instant::now(), result, then, page, config, keep: task.keep, stopped: false, root };
+        let job = Job { id, name: task.name.clone(), lines, pid, started: Instant::now(), result, then, page, config, keep: task.keep, stopped: false, root };
         match self.jobs.iter().position(|j| j.name == job.name && j.root == job.root) {
             Some(i) => self.jobs[i] = job,
             None => self.jobs.push(job),
         }
         self.job = id;
         self.bottom = Some(Bottom::Output);
+        if debug {
+            self.start_debugger(id, &task);
+        }
     }
 
     /// Stops the chosen configuration, or else what the panel shows.
@@ -297,9 +305,13 @@ impl App {
     }
 
     fn stop_one(&mut self, id: u64) {
+        let debugged = self.debugged(id);
         let Some(j) = self.jobs.iter_mut().find(|j| j.id == id) else { return };
-        (j.stopped, j.then) = (true, None);
-        if let Some(pid) = j.pid {
+        let again = std::mem::replace(&mut j.stopped, true);
+        j.then = None;
+        if debugged {
+            self.stop_debugged(again);
+        } else if let Some(pid) = j.pid {
             let keep = j.keep;
             std::thread::spawn(move || if keep { runner::close(pid) } else { runner::stop(pid) });
         }
@@ -440,7 +452,9 @@ impl App {
         });
         let root = j.root.clone();
         if let Some((p, line, col)) = go {
-            self.goto(&root.join(p), line, col);
+            // Cargo counts from the workspace, which may be further up.
+            let file = root.ancestors().map(|a| a.join(&p)).find(|f| f.is_file()).unwrap_or_else(|| root.join(&p));
+            self.goto(&file, line, col);
         }
         if let Some(u) = page {
             browse(&u);

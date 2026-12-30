@@ -218,7 +218,12 @@ impl Solution {
             }
             Kind::Rust { manifest } => {
                 let mut v = vec![Item::Project(stem(root), manifest.clone())];
-                v.extend(files::children(root).into_iter().filter(|c| c.1).map(|c| c.0.join("Cargo.toml")).filter(|f| f.is_file()).map(|f| Item::Project(stem(f.parent().unwrap_or(&f)), f)));
+                // Members of the workspace, and packages beside it.
+                let mut more = crate::cargo::members(root);
+                more.extend(files::children(root).into_iter().filter(|c| c.1).map(|c| c.0.join("Cargo.toml")).filter(|f| f.is_file()));
+                more.sort();
+                more.dedup();
+                v.extend(more.into_iter().map(|f| Item::Project(stem(f.parent().unwrap_or(&f)), f)));
                 (stem(root), v)
             }
             Kind::Folder => (root.file_name().unwrap_or_default().to_string_lossy().into_owned(), vec![]),
@@ -276,6 +281,15 @@ impl Solution {
             }
         }
         let others: HashSet<&Path> = self.projects.iter().filter(|p| p.1 != file).filter_map(|p| p.1.parent()).filter(|p| *p != dir).collect();
+        // Packages of a workspace have rows of their own, and folders that hold
+        // nothing else need none.
+        let list: &mut dyn FnMut(&Path) -> Vec<(PathBuf, bool)> = &mut |d: &Path| {
+            let mut v = list(d);
+            if ext == "toml" {
+                v.retain(|(p, dir)| !dir || !others.contains(p.as_path()) && !(others.iter().any(|o| o.starts_with(p)) && list(p).iter().all(|c| others.contains(c.0.as_path()))));
+            }
+            v
+        };
         let kids: Vec<_> = list(dir)
             .into_iter()
             .filter(|(p, is_dir)| {

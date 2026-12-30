@@ -29,6 +29,8 @@ pub struct Config {
     pub keep: bool,
     /// Made or changed by the user, so it is saved.
     pub own: bool,
+    /// Started under the debugger, this time.
+    pub debug: bool,
 }
 
 #[derive(Default)]
@@ -100,7 +102,7 @@ impl Config {
 
     fn read(j: &Json) -> Option<Self> {
         let s = |k: &str| j.get(k).str().unwrap_or("").to_owned();
-        let c = Self { name: s("name"), program: s("program"), args: s("args"), dir: s("dir"), env: s("env"), before: s("before"), url: s("url"), keep: j.get("keep").bool().unwrap_or(false), own: true };
+        let c = Self { name: s("name"), program: s("program"), args: s("args"), dir: s("dir"), env: s("env"), before: s("before"), url: s("url"), keep: j.get("keep").bool().unwrap_or(false), own: true, debug: false };
         (!c.name.is_empty()).then_some(c)
     }
 }
@@ -160,7 +162,7 @@ pub fn discover(kind: &Kind, root: &Path, solution: &Solution, unreal: &str) -> 
             }
             v.extend(find("Run tests").map(|t| Config::of("All tests", t)));
         }
-        Kind::Rust { .. } => v.extend(tasks.iter().filter(|t| !t.name.starts_with("Build")).map(|t| Config::of(t.name.clone(), t))),
+        Kind::Rust { .. } => v.extend(tasks.iter().filter(|t| t.name.starts_with("Run") || t.name == "All tests").map(|t| Config::of(t.name.clone(), t))),
         Kind::Folder => {}
     }
     v
@@ -231,7 +233,7 @@ mod tests {
 
     #[test]
     fn configurations_round_trip() {
-        let c = Config { name: "é \"x\"".into(), program: "a".into(), args: "b \"c d\"".into(), dir: "sub".into(), env: "A=1\nbad\nB = x=y".into(), before: "make all".into(), url: "http://x".into(), keep: true, own: true };
+        let c = Config { name: "é \"x\"".into(), program: "a".into(), args: "b \"c d\"".into(), dir: "sub".into(), env: "A=1\nbad\nB = x=y".into(), before: "make all".into(), url: "http://x".into(), keep: true, own: true, debug: false };
         assert_eq!(Config::read(&Json::parse(&c.json().pretty()).unwrap()), Some(c.clone()));
         let t = c.task(Path::new("/r"));
         assert_eq!(t.env, [("A".into(), "1".into()), ("B".into(), "x=y".into())]);

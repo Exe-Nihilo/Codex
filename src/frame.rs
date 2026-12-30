@@ -255,7 +255,7 @@ impl App {
                     ui.painter().rect_filled(r, t.small_radius(), if resp.hovered() { crate::theme::mix(c, t.fg, 0.2) } else { c });
                     t.bg
                 }
-                None if tip.starts_with("Run") => t.green(),
+                None if ["Run", "Debug", "Continue"].iter().any(|s| tip.starts_with(s)) => t.green(),
                 None => t.muted().gamma_multiply(0.5),
             };
             if on.is_none() && resp.hovered() {
@@ -268,8 +268,12 @@ impl App {
         if solid(ui, Icon::Stop, &self.tip("Stop", "Stop"), any.then_some(t.red())).clicked() {
             self.run(Cmd::Stop);
         }
-        let tip = self.tip(if running { "Restart" } else { "Run" }, "Run or restart");
-        if solid(ui, if running { look::RERUN } else { Icon::Play }, &tip, running.then_some(t.green())).clicked() {
+        let held = self.debug.session.as_ref().map(|s| s.paused());
+        if solid(ui, look::BUG, &self.tip("Debug", "Debug"), held.is_some().then_some(t.green())).clicked() {
+            self.run(if held.is_some() { Cmd::DebugPanel } else { Cmd::Debug });
+        }
+        let tip = self.tip(if held == Some(true) { "Continue" } else if running { "Restart" } else { "Run" }, "Run or restart");
+        if solid(ui, if running && held != Some(true) { look::RERUN } else { Icon::Play }, &tip, running.then_some(t.green())).clicked() {
             self.run(Cmd::Run);
         }
         ui.add_space(4.0);
@@ -438,7 +442,7 @@ impl App {
             ui.add_space(4.0);
             let live = self.jobs.iter().any(|j| j.pid.is_some());
             let errors = self.intel.diags.values().flatten().any(|d| d.severity == 1);
-            let mut v = vec![(Bottom::Usages, look::USAGES, self.tip("Usages", ""), None), (Bottom::Search, look::SEARCH, self.tip("Find in project", "Find in project"), None), (Bottom::Problems, look::PROBLEMS, self.tip("Problems", "Problems"), errors.then_some(t.red())), (Bottom::Terminal, look::TERMINAL, self.tip("Terminal", "Terminal"), None), (Bottom::Output, Icon::Play, self.tip("Run", "Run output"), live.then_some(t.green()))];
+            let mut v = vec![(Bottom::Usages, look::USAGES, self.tip("Usages", ""), None), (Bottom::Search, look::SEARCH, self.tip("Find in project", "Find in project"), None), (Bottom::Problems, look::PROBLEMS, self.tip("Problems", "Problems"), errors.then_some(t.red())), (Bottom::Terminal, look::TERMINAL, self.tip("Terminal", "Terminal"), None), (Bottom::Debug, look::BUG, self.tip("Debug", "Debug panel"), self.debug.session.as_ref().map(|s| if s.paused() { t.yellow() } else { t.green() })), (Bottom::Output, Icon::Play, self.tip("Run", "Run output"), live.then_some(t.green()))];
             if !self.data.connections.is_empty() {
                 v.insert(0, (Bottom::Results, look::TABLE, "Query results".to_owned(), None));
             }
