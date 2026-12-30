@@ -1,0 +1,19 @@
+[package]
+name = "grimoire"
+version = "0.1.0"
+edition = "2024"
+
+# Policy: as few third-party libraries as possible. egui (through eframe) draws
+# the window and text. The theme library is our own, shared with the Sanctum shell.
+[dependencies]
+eframe = { version = "0.38", default-features = false, features = ["glow", "clipboard", "default_fonts"] }
+master = { package = "theme", path = "../Sanctum/theme" }
+ropey = { version = "1", default-features = false, features = ["simd"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+eframe = { version = "0.38", default-features = false, features = ["wayland", "x11"] }
+
+# Libraries are optimised even in debug builds so the editor stays smooth,
+# while our own code still compiles quickly.
+[profile.dev.package."*"]
+opt-level = 2

@@ -1,0 +1,431 @@
+//! Fast line-by-line syntax coloring. It only has to look right while typing;
+//! real understanding of the code comes from the language servers.
+
+use crate::theme::Theme;
+use eframe::egui::Color32;
+use ropey::Rope;
+use std::{ops::Range, path::Path};
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Lang {
+    Plain,
+    Cpp,
+    CSharp,
+    Razor,
+    Markup,
+    Css,
+    Json,
+    Ini,
+    Sql,
+    Rust,
+    Script,
+    Diff,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Tok {
+    Text,
+    Keyword,
+    Type,
+    Func,
+    Macro,
+    Str,
+    Num,
+    Comment,
+    Punct,
+    Added,
+    Removed,
+    Hunk,
+}
+
+/// Endings that plugins give the colours of a language.
+static MORE: std::sync::RwLock<Vec<(String, Lang)>> = std::sync::RwLock::new(vec![]);
+
+pub fn more(v: Vec<(String, Lang)>) {
+    if let Ok(mut m) = MORE.write() {
+        *m = v;
+    }
+}
+
+impl Lang {
+    pub fn of(path: &Path) -> Self {
+        let name = path.file_name().unwrap_or_default().to_string_lossy().to_lowercase();
+        match name.rsplit('.').next().unwrap_or("") {
+            "h" | "hpp" | "cpp" | "c" | "cc" | "inl" | "usf" | "ush" | "hlsl" => Self::Cpp,
+            "cs" => Self::CSharp,
+            "razor" | "cshtml" => Self::Razor,
+            "html" | "xml" | "csproj" | "props" | "targets" | "xaml" | "svg" | "slnx" => Self::Markup,
+            "css" | "scss" => Self::Css,
+            "json" | "uproject" | "uplugin" | "js" | "ts" | "qml" => Self::Json,
+            "ini" | "toml" | "yml" | "yaml" | "editorconfig" | "gitignore" | "dvignore" => Self::Ini,
+            "sql" => Self::Sql,
+            "rs" => Self::Rust,
+            "ps1" | "sh" | "py" | "bat" => Self::Script,
+            "diff" | "patch" => Self::Diff,
+            // What plugins know, if any.
+            e => MORE.read().ok().and_then(|m| m.iter().find(|x| x.0 == e).map(|x| x.1)).unwrap_or(Self::Plain),
+        }
+    }
+
+    /// As plugins call them.
+    pub fn by_name(name: &str) -> Option<Self> {
+        Some(match name {
+            "text" => Self::Plain,
+            "cpp" => Self::Cpp,
+            "csharp" => Self::CSharp,
+            "razor" => Self::Razor,
+            "html" => Self::Markup,
+            "css" => Self::Css,
+            "json" => Self::Json,
+            "ini" => Self::Ini,
+            "sql" => Self::Sql,
+            "rust" => Self::Rust,
+            "script" => Self::Script,
+            _ => return None,
+        })
+    }
+
+    pub fn line_comment(self) -> Option<&'static str> {
+        match self {
+            Self::Cpp | Self::CSharp | Self::Json | Self::Rust | Self::Razor => Some("//"),
+            Self::Ini | Self::Script => Some("#"),
+            Self::Sql => Some("--"),
+            _ => None,
+        }
+    }
+
+    /// Name used by the language server protocol.
+    pub fn lsp_id(self) -> &'static str {
+        match self {
+            Self::Cpp => "cpp",
+            Self::CSharp => "csharp",
+            Self::Razor => "aspnetcorerazor",
+            _ => "plaintext",
+        }
+    }
+
+    fn keywords(self) -> &'static str {
+        match self {
+            Self::Cpp => " alignas alignof auto bool break case catch char class const constexpr const_cast continue decltype default delete do double dynamic_cast else enum explicit extern false final float for friend goto if inline int long mutable namespace new noexcept nullptr operator override private protected public reinterpret_cast requires return short signed sizeof static static_assert static_cast struct switch template this throw true try typedef typeid typename union unsigned using virtual void volatile while concept co_await co_return co_yield int8 int16 int32 int64 uint8 uint16 uint32 uint64 TEXT ",
+            Self::CSharp | Self::Razor => " abstract as async await base bool break byte case catch char checked class const continue decimal default delegate do double else enum event explicit extern false finally fixed float for foreach get global if implicit in init int interface internal is lock long nameof namespace new not null object operator or and out override params partial private protected public readonly record ref required return sbyte sealed set short sizeof static string struct switch this throw true try typeof uint ulong unchecked unsafe ushort using value var virtual void volatile when where while with yield page inject inherits implements layout code rendermode attribute typeparam bind key ",
+            Self::Rust => " as async await break const continue crate dyn else enum extern false fn for if impl in let loop match mod move mut pub ref return self Self static struct super trait true type unsafe use where while bool char str u8 u16 u32 u64 usize i8 i16 i32 i64 isize f32 f64 ",
+            Self::Sql => " add all alter and as asc begin between by case cast check column commit constraint create cross database declare default delete desc distinct drop else end exec exists foreign from full group having identity if in index inner insert into is join key left like not null offset on or order outer over partition primary procedure references right rollback select set table then top transaction union unique update use values view when where with int bigint bit varchar nvarchar datetime2 decimal uniqueidentifier limit ",
+            Self::Json => " true false null const let var function return if else for while import export from new class property readonly signal undefined ",
+            Self::Script => " if else elif fi for foreach in do done while case esac function return param def class import from as try except catch finally with not and or True False None echo set export local ",
+            _ => " true false ",
+        }
+    }
+}
+
+pub fn color(t: &Theme, tok: Tok) -> Color32 {
+    match tok {
+        Tok::Text => t.fg,
+        Tok::Keyword => t.ansi[5],
+        Tok::Type => t.ansi[3],
+        Tok::Func => t.ansi[4],
+        Tok::Macro | Tok::Hunk => t.ansi[6],
+        Tok::Str | Tok::Added => t.ansi[2],
+        Tok::Num => t.ansi[11],
+        Tok::Comment => t.muted(),
+        Tok::Punct => crate::theme::mix(t.fg, t.muted(), 0.5),
+        Tok::Removed => t.ansi[1],
+    }
+}
+
+/// What a line starts inside of. `Code` is C# inside Razor, with brace depth.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum State {
+    #[default]
+    Normal,
+    Block,
+    RawStr,
+    Tag,
+    Code(u16),
+    CodeBlock(u16),
+}
+
+#[derive(Default)]
+pub struct Highlighter {
+    /// State at the start of each line that has been worked out so far.
+    starts: Vec<State>,
+}
+
+pub type Spans = Vec<(Range<usize>, Tok)>;
+
+impl Highlighter {
+    pub fn invalidate(&mut self, line: usize) {
+        self.starts.truncate(line + 1);
+    }
+
+    /// Colors for one line, as byte ranges covering all of `text`.
+    pub fn line(&mut self, rope: &Rope, lang: Lang, line: usize, text: &str) -> Spans {
+        if self.starts.is_empty() {
+            self.starts.push(State::Normal);
+        }
+        while self.starts.len() <= line {
+            let i = self.starts.len() - 1;
+            let s = rope.line(i).to_string();
+            let next = scan(lang, self.starts[i], s.trim_end_matches(['\n', '\r'])).1;
+            self.starts.push(next);
+        }
+        scan(lang, self.starts[line], text).0
+    }
+}
+
+fn find(s: &str, from: usize, pat: &str) -> Option<usize> {
+    s[from..].find(pat).map(|i| from + i + pat.len())
+}
+
+pub fn scan(lang: Lang, state: State, s: &str) -> (Spans, State) {
+    let mut out: Spans = vec![];
+    let whole = |t| vec![(0..s.len(), t)];
+    match lang {
+        Lang::Plain => return (whole(Tok::Text), State::Normal),
+        Lang::Diff => {
+            let t = match s.as_bytes().first() {
+                Some(b'+') => Tok::Added,
+                Some(b'-') => Tok::Removed,
+                Some(b'@') => Tok::Hunk,
+                _ => Tok::Text,
+            };
+            return (whole(t), State::Normal);
+        }
+        _ => {}
+    }
+    let mut push = |r: Range<usize>, t: Tok| {
+        if r.is_empty() {
+            return;
+        }
+        match out.last_mut() {
+            Some((last, lt)) if *lt == t && last.end == r.start => last.end = r.end,
+            _ => out.push((r, t)),
+        }
+    };
+    let b = s.as_bytes();
+    let markup = matches!(lang, Lang::Razor | Lang::Markup);
+    let (mut i, mut st) = (0, state);
+    let first = s.len() - s.trim_start().len();
+
+    while i < s.len() {
+        // Finish anything left open by earlier lines.
+        let close = match st {
+            State::Block if markup => Some(if s[i..].contains("*@") && !s[i..].contains("-->") { "*@" } else { "-->" }),
+            State::Block | State::CodeBlock(_) => Some("*/"),
+            State::RawStr => Some("\"\"\""),
+            _ => None,
+        };
+        if let Some(close) = close {
+            let t = if st == State::RawStr { Tok::Str } else { Tok::Comment };
+            let end = find(s, i, close);
+            push(i..end.unwrap_or(s.len()), t);
+            let Some(end) = end else { return (out, st) };
+            i = end;
+            st = if let State::CodeBlock(d) = st { State::Code(d) } else { State::Normal };
+            continue;
+        }
+        let rest = &s[i..];
+        let c = rest.chars().next().unwrap();
+        let n = c.len_utf8();
+
+        // Markup outside of C#. Lines of markup inside a code block count too.
+        let in_code = matches!(st, State::Code(_));
+        let html_line = in_code && b.get(first) == Some(&b'<') && lang == Lang::Razor;
+        if markup && (!in_code || html_line) {
+            if rest.starts_with("<!--") || rest.starts_with("@*") {
+                let end = find(s, i, if c == '<' { "-->" } else { "*@" });
+                push(i..end.unwrap_or(s.len()), Tok::Comment);
+                if end.is_none() {
+                    return (out, State::Block);
+                }
+                i = end.unwrap();
+            } else if c == '<' {
+                let len = rest[1..].find(|c: char| !(c.is_alphanumeric() || "/_.:-!?".contains(c))).map_or(rest.len(), |x| x + 1);
+                let comp = rest[1..].trim_start_matches('/').starts_with(char::is_uppercase);
+                push(i..i + len, if comp { Tok::Type } else { Tok::Keyword });
+                i += len;
+                if !in_code {
+                    st = State::Tag;
+                }
+            } else if c == '>' || rest.starts_with("/>") {
+                let len = if c == '>' { 1 } else { 2 };
+                push(i..i + len, Tok::Keyword);
+                i += len;
+                if !in_code {
+                    st = State::Normal;
+                }
+            } else if c == '"' && (st == State::Tag || in_code) {
+                let end = find(s, i + 1, "\"").unwrap_or(s.len());
+                push(i..end, Tok::Str);
+                i = end;
+            } else if c == '@' && lang == Lang::Razor {
+                let len = rest[1..].find(|c: char| !(c.is_alphanumeric() || c == '_')).map_or(rest.len(), |x| x + 1);
+                let word = &rest[1..len];
+                let block = matches!(word, "" | "code" | "functions" | "if" | "for" | "foreach" | "while" | "switch" | "else" | "try" | "lock" | "using");
+                push(i..i + len, if block || lang.keywords().contains(&format!(" {word} ")) { Tok::Macro } else { Tok::Func });
+                i += len;
+                if block && !in_code && (s[i..].contains('{') || (i == s.trim_end().len() && word != "")) {
+                    st = State::Code(0);
+                }
+            } else {
+                let attr = st == State::Tag || in_code;
+                let len = if c.is_alphanumeric() { rest.find(|c: char| !(c.is_alphanumeric() || "-_:".contains(c))).unwrap_or(rest.len()) } else { n };
+                push(i..i + len, if attr && s[i + len..].starts_with('=') { Tok::Func } else { Tok::Text });
+                i += len;
+            }
+            continue;
+        }
+
+        let slash = !matches!(lang, Lang::Ini | Lang::Script | Lang::Sql | Lang::Css);
+        let hash = matches!(lang, Lang::Ini | Lang::Script);
+        if (slash && rest.starts_with("//")) || (hash && c == '#') || (lang == Lang::Ini && c == ';') || (lang == Lang::Sql && rest.starts_with("--")) {
+            push(i..s.len(), Tok::Comment);
+            break;
+        }
+        if rest.starts_with("/*") && !hash {
+            let end = find(s, i + 2, "*/");
+            push(i..end.unwrap_or(s.len()), Tok::Comment);
+            match end {
+                Some(e) => i = e,
+                None => return (out, if let State::Code(d) = st { State::CodeBlock(d) } else { State::Block }),
+            }
+            continue;
+        }
+        if c == '#' && i == first && matches!(lang, Lang::Cpp | Lang::CSharp) {
+            let word = rest[1..].len() - rest[1..].trim_start().len() + 1;
+            let len = rest[word..].find(|c: char| !c.is_alphabetic()).map_or(rest.len(), |x| x + word);
+            push(i..i + len, Tok::Macro);
+            i += len;
+            if s[i..].trim_start().starts_with('<') {
+                push(i..s.len(), Tok::Str);
+                break;
+            }
+            continue;
+        }
+        if lang == Lang::CSharp && rest.starts_with("\"\"\"") {
+            let end = find(s, i + 3, "\"\"\"");
+            push(i..end.unwrap_or(s.len()), Tok::Str);
+            match end {
+                Some(e) => i = e,
+                None => return (out, State::RawStr),
+            }
+            continue;
+        }
+        // A lone ' is a Rust lifetime or a C++ digit separator, not a string.
+        let lifetime = c == '\'' && lang == Lang::Rust && b.get(i + 2) != Some(&b'\'') && b.get(i + 1) != Some(&b'\\');
+        if (c == '"' || c == '\'' || (c == '`' && lang == Lang::Json)) && !lifetime {
+            let verbatim = i > 0 && b[i - 1] == b'@';
+            let mut j = i + 1;
+            while j < b.len() && b[j] != c as u8 {
+                j += if b[j] == b'\\' && !verbatim { 2 } else { 1 };
+            }
+            let mut j = (j + 1).min(s.len());
+            while !s.is_char_boundary(j) {
+                j += 1;
+            }
+            push(i..j, Tok::Str);
+            i = j;
+            continue;
+        }
+        if c.is_ascii_digit() {
+            let len = rest.find(|c: char| !(c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '\'')).unwrap_or(rest.len());
+            push(i..i + len, Tok::Num);
+            i += len;
+            continue;
+        }
+        if c.is_alphabetic() || c == '_' {
+            let len = rest.find(|c: char| !(c.is_alphanumeric() || c == '_')).unwrap_or(rest.len());
+            let w = &rest[..len];
+            let after = rest[len..].trim_start();
+            let key = if lang == Lang::Sql { w.to_lowercase() } else { w.into() };
+            let caps = len > 2 && !w.chars().any(|c| c.is_lowercase()) && w.chars().any(|c| c.is_alphabetic());
+            let tok = if lang.keywords().contains(&format!(" {key} ")) {
+                Tok::Keyword
+            } else if caps && matches!(lang, Lang::Cpp | Lang::Rust) {
+                Tok::Macro
+            } else if after.starts_with('(') || (lang == Lang::Rust && after.starts_with('!')) {
+                Tok::Func
+            } else if matches!(lang, Lang::Ini | Lang::Css) && (after.starts_with('=') || after.starts_with(':')) {
+                Tok::Func
+            } else if c.is_uppercase() && !matches!(lang, Lang::Ini | Lang::Sql | Lang::Script) {
+                Tok::Type
+            } else {
+                Tok::Text
+            };
+            push(i..i + len, tok);
+            i += len;
+            continue;
+        }
+        if let State::Code(d) = st {
+            if c == '{' {
+                st = State::Code(d + 1);
+            } else if c == '}' {
+                st = if d <= 1 { State::Normal } else { State::Code(d - 1) };
+            }
+        }
+        push(i..i + n, if c.is_whitespace() { Tok::Text } else { Tok::Punct });
+        i += n;
+    }
+    (out, st)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tok(lang: Lang, s: &str, word: &str) -> Tok {
+        let at = s.find(word).unwrap();
+        scan(lang, State::Normal, s).0.into_iter().find(|(r, _)| r.contains(&at)).unwrap().1
+    }
+
+    #[test]
+    fn unreal_cpp() {
+        let s = "UPROPERTY(EditAnywhere) TObjectPtr<UStaticMesh> Mesh = nullptr; // hi";
+        assert_eq!(tok(Lang::Cpp, s, "UPROPERTY"), Tok::Macro);
+        assert_eq!(tok(Lang::Cpp, s, "TObjectPtr"), Tok::Type);
+        assert_eq!(tok(Lang::Cpp, s, "nullptr"), Tok::Keyword);
+        assert_eq!(tok(Lang::Cpp, s, "// hi"), Tok::Comment);
+        assert_eq!(tok(Lang::Cpp, "#include \"A.h\"", "#inc"), Tok::Macro);
+    }
+
+    #[test]
+    fn razor_switches_between_markup_and_code() {
+        let src = "<Card Title=\"x\">@Name</Card>\n@code {\n    private int count = 1;\n    void F() { }\n}\n<p>text</p>";
+        let rope = Rope::from_str(src);
+        let mut h = Highlighter::default();
+        let mut at = |line: usize, word: &str| {
+            let t = rope.line(line).to_string().trim_end().to_owned();
+            let i = t.find(word).unwrap();
+            h.line(&rope, Lang::Razor, line, &t).into_iter().find(|(r, _)| r.contains(&i)).unwrap().1
+        };
+        assert_eq!(at(0, "Card"), Tok::Type);
+        assert_eq!(at(2, "private"), Tok::Keyword);
+        assert_eq!(at(2, "1"), Tok::Num);
+        assert_eq!(at(5, "text"), Tok::Text);
+        assert_eq!(at(5, "<p"), Tok::Keyword);
+    }
+
+    #[test]
+    fn spans_always_cover_the_line_exactly() {
+        let bits = ["\"", "'", "\\", "/*", "*/", "//", "é", "🙂", "<", ">", "@", "@*", "*@", "{", "}", "#", " ", "a", "1", "\"\"\"", "<!--", "-->", "=", "A", "@code", "/>"];
+        let langs = [Lang::Cpp, Lang::CSharp, Lang::Razor, Lang::Markup, Lang::Css, Lang::Json, Lang::Ini, Lang::Sql, Lang::Rust, Lang::Script];
+        let mut seed = 7u64;
+        let mut r = |n: usize| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) as usize % n
+        };
+        for lang in langs {
+            let mut st = State::Normal;
+            for _ in 0..4000 {
+                let s: String = (0..r(12)).map(|_| bits[r(bits.len())]).collect();
+                let (spans, next) = scan(lang, st, &s);
+                let mut at = 0;
+                for (range, _) in spans {
+                    assert!(range.start == at && s.is_char_boundary(range.end), "{lang:?} {s:?}");
+                    at = range.end;
+                }
+                assert_eq!(at, s.len(), "{lang:?} {st:?} {s:?}");
+                st = next;
+            }
+        }
+    }
+}
