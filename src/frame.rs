@@ -97,6 +97,10 @@ impl App {
                     ui.add_space(8.0);
                     self.header_right(ui, t, width);
                 }
+                if width >= 740.0 {
+                    ui.add_space(8.0);
+                    self.update_button(ui, t);
+                }
                 let to = ui.min_rect().min.x - 4.0;
                 // An open menu closes with a click beside it, so then the
                 // click has to come here and not to Windows.

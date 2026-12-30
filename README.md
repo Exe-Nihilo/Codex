@@ -93,7 +93,8 @@ press new ones.
 Colors, corner radius, borders, gaps, transparency and blur come from
 `~/.config/theme/current.json`, which every app can read. Grimoire checks it a
 few times a second and restyles itself. The format is described in the Sanctum
-repository, which must sit next to this one because it holds the theme library.
+repository. The library that reads it is in the `common` repository, which must sit
+next to this one.
 With blur set to `glass` it takes on the shell's look; pop-ups inside the window
 are solid, because only what is behind the window can be blurred.
 On Omarchy, its own `colors.toml` is used instead.
@@ -104,6 +105,15 @@ The cogwheel or Ctrl+Alt+S. Changes count at once, in every open window, and are
 kept in `~/.config/grimoire/config.toml`. That file can also be edited by hand:
 comments and lines Grimoire doesn't know stay. Connection strings in a project's
 `appsettings*.json` are found by themselves.
+
+## Updates
+
+Once a day, when it starts, Grimoire looks for a newer release on GitHub and shows
+"Update to …" in the top bar. A click downloads it, checks its signature and puts it
+in place; what is open goes on, and the next start is the new version. Settings >
+Projects turns this off or looks at once. A Grimoire built from source is left alone.
+How to make a release is in the `common` repository; the public key goes into
+`src/updates.rs`.
 
 ## Plugins
 

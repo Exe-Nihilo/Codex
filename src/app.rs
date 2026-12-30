@@ -54,6 +54,7 @@ pub enum Msg {
     PickedFile(&'static str, Option<PathBuf>),
     Plugin(plugins::Answer),
     Debug(u64, crate::debug::News),
+    Updates(crate::updates::News),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -97,6 +98,7 @@ pub enum Cmd {
     Complete,
     Problems,
     RestartIntel,
+    Updates,
     Show(Side),
     PickTask,
     Build,
@@ -207,7 +209,7 @@ pub const MENUS: &[(&str, &[Entry])] = &[
             ("Run query", "Ctrl+Enter", Cmd::RunQuery),
         ],
     ),
-    ("Tools", &[("All commands…", "Ctrl+Shift+P", Cmd::Commands), ("Switch branch…", "", Cmd::PickBranch), ("Restart code intelligence", "", Cmd::RestartIntel)]),
+    ("Tools", &[("All commands…", "Ctrl+Shift+P", Cmd::Commands), ("Switch branch…", "", Cmd::PickBranch), ("Restart code intelligence", "", Cmd::RestartIntel), ("Look for updates", "", Cmd::Updates)]),
 ];
 
 struct Palette {
@@ -281,6 +283,7 @@ pub struct App {
     /// A menu that a script wants open.
     pub popup: String,
     pub options: Option<Options>,
+    pub updates: crate::updates::Updates,
     pub plugins: Vec<Plugin>,
     pub config_stamp: Option<std::time::SystemTime>,
     /// "Don't ask again", in a question that has it.
@@ -387,6 +390,7 @@ impl App {
             nav_at: 0,
             popup: String::new(),
             options: None,
+            updates: Default::default(),
             plugins: vec![],
             config_stamp: config::stamp(),
             remember: false,
@@ -432,6 +436,7 @@ impl App {
             Some(f) => app.open_folder(&f),
             None => app.go_home(),
         }
+        app.start_updates();
         app
     }
 
@@ -739,6 +744,7 @@ impl App {
                     self.toggle_point(l);
                 }
             }
+            Cmd::Updates => self.look_for_updates(true),
             Cmd::ClearPoints => self.clear_points(),
             Cmd::DebugPanel => self.bottom = Some(Bottom::Debug),
             Cmd::Stop => self.stop_job(),
@@ -859,6 +865,7 @@ impl App {
                 Msg::Picked(Some(p)) => self.open_project(&p),
                 Msg::PickedFile(what, Some(p)) => self.picked_file(what, p),
                 Msg::Plugin(a) => self.plugin_done(a),
+                Msg::Updates(n) => self.update_news(n),
                 Msg::Debug(id, n) => self.debug_news(id, n),
                 _ => {}
             }

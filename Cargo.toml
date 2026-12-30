@@ -4,10 +4,12 @@ version = "0.1.0"
 edition = "2024"
 
 # Policy: as few third-party libraries as possible. egui (through eframe) draws
-# the window and text. The theme library is our own, shared with the Sanctum shell.
+# the window and text. The theme and update libraries are our own, from
+# the "common" repository, which has to be in a folder next to this one.
 [dependencies]
 eframe = { version = "0.38", default-features = false, features = ["glow", "clipboard", "default_fonts"] }
-master = { package = "theme", path = "../Sanctum/theme" }
+master = { package = "theme", path = "../common/theme" }
+update = { path = "../common/update" }
 ropey = { version = "1", default-features = false, features = ["simd"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]

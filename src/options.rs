@@ -420,6 +420,11 @@ impl App {
                 f.choice(ui, "Start with", "When Grimoire is opened without a folder", &mut c.start, &config::START);
                 f.switch(ui, "Open the files from last time", "Each project remembers its tabs", &mut c.reopen_files);
                 f.switch(ui, "Ask before stopping programs", "When you close Grimoire while something it started still runs. Otherwise they stop with it", &mut c.ask_running);
+                f.switch(ui, "Look for updates", "Once a day, when Grimoire starts. Nothing is installed before you say so", &mut c.updates);
+                let (note, can) = self.version_note();
+                if f.row(ui, concat!("Version ", env!("CARGO_PKG_VERSION")), &note, |_, ui| ui.add_enabled(can, egui::Button::new("Look now")).clicked()) == Some(true) {
+                    *act = Some(Cmd::Updates);
+                }
             }
             Page::Look => {
                 let mut theme = t.shared.name.clone();

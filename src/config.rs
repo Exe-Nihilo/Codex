@@ -37,6 +37,8 @@ pub struct Config {
     /// What Grimoire starts with: "projects" or "last project".
     pub start: String,
     pub reopen_files: bool,
+    /// Looks for a new version once a day, at the start.
+    pub updates: bool,
     pub ask_running: bool,
     pub line_numbers: bool,
     pub current_line: bool,
@@ -77,6 +79,7 @@ impl Default for Config {
             open_in: OPEN_IN[0].0.into(),
             start: START[0].0.into(),
             reopen_files: true,
+            updates: true,
             ask_running: false,
             line_numbers: true,
             current_line: true,
@@ -141,9 +144,10 @@ impl Config {
         Ok(c)
     }
 
-    fn switches(&mut self) -> [(&'static str, &mut bool); 14] {
+    fn switches(&mut self) -> [(&'static str, &mut bool); 15] {
         [
             ("reopen_files", &mut self.reopen_files),
+            ("look_for_updates", &mut self.updates),
             ("ask_before_stopping_programs", &mut self.ask_running),
             ("line_numbers", &mut self.line_numbers),
             ("highlight_current_line", &mut self.current_line),

@@ -27,6 +27,7 @@ mod syntax;
 mod sys;
 mod theme;
 mod unreal;
+mod updates;
 mod vcs;
 mod vt;
 
