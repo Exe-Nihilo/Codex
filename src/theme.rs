@@ -61,6 +61,24 @@ pub fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
     c32(Rgb(a.r(), a.g(), a.b()).mix(Rgb(b.r(), b.g(), b.b()), t))
 }
 
+/// How strongly red and green cover: as text, icons and dots, and behind an icon.
+const INK: f32 = 0.85;
+const FILL: f32 = 0.35;
+/// How much more vivid they are behind an icon, as the theme shows through. 1 is as they are.
+const VIVID: f32 = 1.8;
+
+fn toned(c: Color32) -> Color32 {
+    mix(c, Color32::BLACK, 0.15).gamma_multiply(INK)
+}
+
+/// `red` or `green` as the background of a button. What is on it takes `fg`.
+pub fn filled(c: Color32) -> Color32 {
+    let [r, g, b, _] = c.to_srgba_unmultiplied();
+    let gray = 0.299 * r as f32 + 0.587 * g as f32 + 0.114 * b as f32;
+    let [r, g, b] = [r, g, b].map(|v| (gray + (v as f32 - gray) * VIVID).round() as u8);
+    layer((Rgb(r, g, b), FILL))
+}
+
 impl Default for Theme {
     fn default() -> Self {
         master::Theme::default().into()
@@ -114,8 +132,8 @@ impl Theme {
     /// Behind the added and removed lines of a diff.
     pub fn changed(&self, t: crate::syntax::Tok) -> Option<Color32> {
         match t {
-            crate::syntax::Tok::Added => Some(self.green().gamma_multiply(0.2)),
-            crate::syntax::Tok::Removed => Some(self.red().gamma_multiply(0.2)),
+            crate::syntax::Tok::Added => Some(self.green().gamma_multiply(0.12)),
+            crate::syntax::Tok::Removed => Some(self.red().gamma_multiply(0.12)),
             _ => None,
         }
     }
@@ -123,11 +141,13 @@ impl Theme {
     pub fn selected(&self) -> Color32 {
         mix(self.bg, self.selection, 0.35)
     }
+    /// Red and green for buttons, marks and messages: a little darker than in
+    /// code and the terminal, and slightly see-through.
     pub fn red(&self) -> Color32 {
-        self.ansi[1]
+        toned(self.ansi[1])
     }
     pub fn green(&self) -> Color32 {
-        self.ansi[2]
+        toned(self.ansi[2])
     }
     pub fn yellow(&self) -> Color32 {
         self.ansi[3]

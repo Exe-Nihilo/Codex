@@ -48,9 +48,9 @@ fn window_buttons(ui: &mut Ui, t: &Theme, all: egui::Rect) -> egui::Rect {
         let hot = resp.hovered() || (n == 1 && crate::sys::on_maximise());
         if hot {
             let (seen, round) = if zoomed { (r, 0.0.into()) } else { (egui::Rect::from_center_size(r.center(), vec2(28.0, 26.0)), t.small_radius()) };
-            ui.painter().rect_filled(seen, round, if n == 0 { t.red() } else { t.hover() });
+            ui.painter().rect_filled(seen, round, if n == 0 { crate::theme::filled(t.red()) } else { t.hover() });
         }
-        look::icon(ui.painter(), r.center(), 10.0, if hot && n == 0 { t.bg } else { t.fg }, Icon::Glyph(c));
+        look::icon(ui.painter(), r.center(), 10.0, t.fg, Icon::Glyph(c));
         resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, name));
         if n == 1 {
             place = r;
@@ -263,8 +263,9 @@ impl App {
             let (r, resp) = ui.allocate_exact_size(vec2(28.0, 26.0), Sense::click());
             let c = match on {
                 Some(c) => {
-                    ui.painter().rect_filled(r, t.small_radius(), if resp.hovered() { crate::theme::mix(c, t.fg, 0.2) } else { c });
-                    t.bg
+                    let c = crate::theme::filled(c);
+                    ui.painter().rect_filled(r, t.small_radius(), if resp.hovered() { c.lerp_to_gamma(t.fg, 0.2) } else { c });
+                    t.fg
                 }
                 None if ["Run", "Debug", "Continue"].iter().any(|s| tip.starts_with(s)) => t.green(),
                 None => t.muted().gamma_multiply(0.5),
