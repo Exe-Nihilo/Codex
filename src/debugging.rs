@@ -3,11 +3,11 @@
 use crate::{
     app::{App, Bottom, Cmd, Msg, same},
     config::{read_json, write_json},
-    debug::{Debugger, Frame, News, Order, Place, Start, Var},
+    debug::{Debugger, Frame, News, Order, Place, Point, Start, Var, unfit},
     doc::Doc,
     editor::Gutter,
     json::{Json, obj},
-    language,
+    language::{self, ENGINE, Reader},
     look::{self, Icon},
     plugins::{self, Plugin},
     project::{Kind, Task},
@@ -15,7 +15,7 @@ use crate::{
     runner::{self, Event, Job},
     theme::Theme,
 };
-use eframe::egui::{self, Align2, Popup, Pos2, RichText, ScrollArea, Sense, Ui, vec2};
+use eframe::egui::{self, Align2, Key, Modifiers, Popup, Pos2, RichText, ScrollArea, Sense, Ui, vec2};
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -25,7 +25,12 @@ use std::{
 #[derive(Default)]
 pub struct Debugging {
     /// Sorted, for this project.
-    pub points: Vec<Place>,
+    pub points: Vec<Point>,
+    /// The breakpoint whose condition is written, with what is there so far.
+    pub asking: Option<Point>,
+    /// The variable that gets another value, by its place in the list, and
+    /// whether its field is new.
+    changing: Option<(usize, String, bool)>,
     pub session: Option<Session>,
     /// What the mouse is on, until the program says what it is worth.
     look: Option<(String, Pos2, usize)>,
@@ -97,12 +102,19 @@ fn expression(text: &str, col: usize) -> Option<String> {
     (!c[start].is_ascii_digit()).then(|| c[start..end].iter().collect())
 }
 
+/// A value as someone would write it: only the first part of `Angry (1)` and of
+/// `0x7ff6 : "text"`.
+fn written(value: &str) -> String {
+    let v = value.split_once(" : ").map_or(value, |v| v.0);
+    v.strip_suffix(')').and_then(|v| v.rsplit_once(" (")).map_or(v, |v| v.0).to_owned()
+}
+
 /// Files that say how to show the types of Unreal and of C++ itself.
 fn natvis(kind: &Kind) -> Vec<PathBuf> {
     let list = |p: PathBuf| fs::read_dir(p).into_iter().flatten().flatten().map(|e| e.path());
     let mut v = vec![];
-    if let Kind::Unreal { engine: Some(e), .. } = kind {
-        v.extend(list(e.join("Engine/Extras/VisualStudioDebugging")).filter(|p| p.extension().is_some_and(|e| e == "natvis")));
+    if let Some(e) = kind.fact(ENGINE) {
+        v.extend(list(Path::new(e).join("Engine/Extras/VisualStudioDebugging")).filter(|p| p.extension().is_some_and(|e| e == "natvis")));
     }
     let studio = list(r"C:\Program Files\Microsoft Visual Studio".into()).flat_map(list).map(|p| p.join(r"Common7\Packages\Debugger\Visualizers\stl.natvis"));
     v.extend(studio.filter(|p| p.is_file()).last());
@@ -113,7 +125,7 @@ fn natvis(kind: &Kind) -> Vec<PathBuf> {
 /// debugged.
 fn direct(mut c: Config, root: &Path) -> Result<Config, String> {
     let program = Path::new(c.program.trim().trim_matches('"')).file_stem().unwrap_or_default().to_string_lossy().to_lowercase();
-    let reader = |p: &Plugin| p.project.as_ref().and_then(|j| j.reader).filter(|r| r.program() == program);
+    let reader = |p: &Plugin| p.project.as_ref().and_then(|j| j.reader).filter(|r| r.program() == Some(program.as_str()));
     if let Some(r) = language::on().iter().find_map(|p| reader(p)) {
         let args = run::split(&c.args);
         let (build, exe, rest) = r.built(&args, root).ok_or("Choose a program to debug it. Tests can't be debugged yet.")?;
@@ -137,13 +149,20 @@ impl App {
     pub fn load_points(&mut self) {
         let root = self.root.clone().unwrap_or_default();
         let j = read_json(&file());
-        self.debug.points = j.get(&root.to_string_lossy()).arr().iter().filter_map(|p| Some((p.get("file").str()?.into(), p.get("line").num()? as usize - 1))).collect();
+        self.debug.points = j.get(&root.to_string_lossy()).arr().iter().filter_map(|p| Some(Point { at: (p.get("file").str()?.into(), p.get("line").num()?.checked_sub(1)?), when: p.get("when").str().unwrap_or("").into() })).collect();
     }
 
     fn save_points(&mut self) {
         let Some(root) = &self.root else { return };
         let mut j = read_json(&file());
-        let list = self.debug.points.iter().map(|p| obj([("file", p.0.to_string_lossy().as_ref().into()), ("line", (p.1 as f64 + 1.0).into())])).collect();
+        let one = |p: &Point| {
+            let mut j = obj([("file", p.at.0.to_string_lossy().as_ref().into()), ("line", (p.at.1 as f64 + 1.0).into())]);
+            if !p.when.is_empty() {
+                j.set(&["when"], p.when.as_str().into());
+            }
+            j
+        };
+        let list = self.debug.points.iter().map(one).collect();
         j.set(&[&root.to_string_lossy()], Json::Arr(list));
         if let Err(e) = write_json(&file(), &j) {
             self.error(format!("Can't save the breakpoints: {e}"));
@@ -158,18 +177,61 @@ impl App {
         }
     }
 
+    /// The place of a line of the open file, if it can have a breakpoint, and
+    /// which one it has.
+    fn point_at(&mut self, line: usize) -> Option<(Place, Option<usize>)> {
+        let d = self.doc()?;
+        let path = d.path.clone()?;
+        if !native(d) {
+            self.say(format!("Breakpoints work in {} so far", language::debugged()));
+            return None;
+        }
+        let i = self.debug.points.iter().position(|p| p.at.1 == line && same(&p.at.0, &path));
+        Some(((path, line), i))
+    }
+
     /// Sets or removes one.
     pub fn toggle_point(&mut self, line: usize) {
-        let Some(d) = self.doc() else { return };
-        let Some(path) = d.path.clone() else { return };
-        if !native(d) {
-            return self.say(format!("Breakpoints work in {} so far", language::debugged()));
-        }
-        match self.debug.points.iter().position(|p| p.1 == line && same(&p.0, &path)) {
-            Some(i) => _ = self.debug.points.remove(i),
-            None => self.debug.points.push((path, line)),
+        match self.point_at(line) {
+            Some((_, Some(i))) => _ = self.debug.points.remove(i),
+            Some((at, None)) => self.debug.points.push(Point { at, when: String::new() }),
+            None => return,
         }
         self.points_changed();
+    }
+
+    /// Asks when the breakpoint of a line should stop. It may be a new one.
+    pub fn ask_condition(&mut self, line: usize) {
+        let Some((at, i)) = self.point_at(line) else { return };
+        self.debug.asking = Some(i.map_or(Point { at, when: String::new() }, |i| self.debug.points[i].clone()));
+    }
+
+    pub fn condition_ui(&mut self, ctx: &egui::Context, t: &Theme) {
+        let Some(mut p) = self.debug.asking.take() else { return };
+        let (enter, esc) = ctx.input_mut(|i| (i.consume_key(Modifiers::NONE, Key::Enter), i.consume_key(Modifiers::NONE, Key::Escape)));
+        let bad = unfit(p.when.trim(), false);
+        let r = egui::Modal::new(egui::Id::unique("condition")).frame(t.little_frame(12)).show(ctx, |ui| {
+            ui.set_width(520.0);
+            ui.label(RichText::new(format!("Stop at {}:{} only if", p.at.0.file_name().unwrap_or_default().to_string_lossy(), p.at.1 + 1)).color(t.accent));
+            let font = egui::TextStyle::Monospace;
+            ui.add(egui::TextEdit::singleline(&mut p.when).font(font).hint_text("Health < 10 && Target != nullptr").desired_width(f32::INFINITY)).request_focus();
+            let (text, color) = bad.map_or(("Uses the variables of that line. Leave it empty to always stop.", t.muted()), |b| (b, t.red()));
+            ui.label(RichText::new(text).color(color));
+        });
+        if enter && bad.is_none() {
+            p.when = p.when.trim().to_owned();
+            // The lines may have moved since, with the program's own edits.
+            match self.debug.points.iter_mut().find(|x| x.at == p.at) {
+                Some(x) => x.when = p.when,
+                None => self.debug.points.push(p),
+            }
+            self.points_changed();
+            self.focus_editor = true;
+        } else if esc || r.backdrop_response.clicked() {
+            self.focus_editor = true;
+        } else {
+            self.debug.asking = Some(p);
+        }
     }
 
     /// Breakpoints stay with their code when lines come and go above them.
@@ -178,16 +240,16 @@ impl App {
         for d in &mut self.docs {
             for e in std::mem::take(&mut d.shifts) {
                 let Some(path) = &d.path else { continue };
-                for p in self.debug.points.iter_mut().filter(|p| same(&p.0, path)) {
-                    let to = shifted(p.1, e);
-                    moved |= to != p.1;
-                    p.1 = to;
+                for p in self.debug.points.iter_mut().filter(|p| same(&p.at.0, path)) {
+                    let to = shifted(p.at.1, e);
+                    moved |= to != p.at.1;
+                    p.at.1 = to;
                 }
             }
         }
         if moved {
             self.debug.points.sort();
-            self.debug.points.dedup();
+            self.debug.points.dedup_by(|a, b| a.at == b.at);
             self.save_points();
         }
     }
@@ -196,7 +258,7 @@ impl App {
     pub fn gutter(&self) -> Gutter {
         let Some((d, path)) = self.docs.iter().find(|d| Some(d.id) == self.active).and_then(|d| Some((d, d.path.as_ref()?))) else { return Gutter::default() };
         let s = self.debug.session.as_ref();
-        let points = self.debug.points.iter().filter(|p| same(&p.0, path)).map(|p| (p.1, s.is_none_or(|s| s.set.iter().any(|o| o.0 == *p)))).collect();
+        let points = self.debug.points.iter().filter(|p| same(&p.at.0, path)).map(|p| (p.at.1, s.is_none_or(|s| s.set.iter().any(|o| o.0 == p.at)), p.when.clone())).collect();
         // Steps are so short that the line would only flicker.
         let s = s.filter(|s| s.running.is_none_or(|t| t.elapsed() < Duration::from_millis(200)));
         let at = s.and_then(|s| s.stack.get(s.frame)?.place.as_ref().filter(|p| same(&p.0, path)).map(|p| (p.1, s.frame == 0)));
@@ -204,6 +266,11 @@ impl App {
     }
 
     // ---- the program ----
+
+    /// Why the chosen configuration can't be debugged, if it can't.
+    pub fn no_debugging(&self) -> Option<String> {
+        direct(self.runs.current()?.clone(), self.root.as_ref()?).err()
+    }
 
     pub fn debug_picked(&mut self) {
         let Some(root) = self.root.clone() else { return };
@@ -238,9 +305,10 @@ impl App {
 
     pub fn pick_program(&mut self) {
         let mut list = crate::sys::programs();
-        let own = match &self.project {
-            Kind::Unreal { name, .. } => name.to_lowercase(),
-            _ => self.root.as_ref().and_then(|r| r.file_name()).unwrap_or_default().to_string_lossy().to_lowercase(),
+        let unreal = self.project.reader() == Some(Reader::Unreal);
+        let own = match self.project.fact("{name}").filter(|_| unreal) {
+            Some(name) => name.to_lowercase(),
+            None => self.root.as_ref().and_then(|r| r.file_name()).unwrap_or_default().to_string_lossy().to_lowercase(),
         };
         // What belongs to the project first, then what started last.
         list.reverse();
@@ -333,7 +401,7 @@ impl App {
                     self.job_event(id, Event::Lines(done.lines().map(runner::parse).collect()));
                 }
             }
-            News::Running => (s.running, self.debug.look) = (Some(Instant::now()), None),
+            News::Running => (s.running, self.debug.look, self.debug.changing) = (Some(Instant::now()), None, None),
             News::Paused { why, threads, thread } => {
                 (s.running, s.threads, s.thread) = (None, threads, thread);
                 s.why = if why == "Step" { String::new() } else { why.clone() };
@@ -356,13 +424,13 @@ impl App {
                     self.goto(&p, line, 0);
                 }
             }
-            News::Vars(v) => s.vars = v,
+            News::Vars(v) => (s.vars, self.debug.changing) = (v, None),
+            News::Note(e) => self.error(e),
             News::Set(v) => s.set = v,
             News::Look(e, v) => {
                 let Some((_, pos, at)) = self.debug.look.take_if(|l| l.0 == e) else { return };
-                match v {
-                    Some(v) => self.intel.hover = Some((if v.value.is_empty() { format!("{e}: {}", v.kind) } else { format!("{e} = {}\n{}", v.value, v.kind) }, pos, at)),
-                    None => self.hover_code(at),
+                if let Some(v) = v {
+                    self.intel.hover = Some((if v.value.is_empty() { format!("{e}: {}", v.kind) } else { format!("{e} = {}\n{}", v.value, v.kind) }, pos, at));
                 }
             }
             News::Ended(code) => self.debug_ended(id, code.map_or("The program runs on by itself".into(), |c| if c < 0x8000_0000 { format!("Exit code {c}") } else { format!("Exit code 0x{c:08x}") }), code.is_none_or(|c| c == 0)),
@@ -371,6 +439,7 @@ impl App {
     }
 
     fn debug_ended(&mut self, id: u64, text: String, ok: bool) {
+        self.debug.changing = None;
         let rest = self.debug.session.take().map_or(String::new(), |s| s.text);
         let mut lines: Vec<_> = rest.lines().map(runner::parse).collect();
         let stopped = self.jobs.iter().any(|j| j.id == id && j.stopped);
@@ -387,15 +456,14 @@ impl App {
         }
     }
 
-    /// Asks the program about the name under the mouse. False if it can't tell.
-    pub fn hover_value(&mut self, at: usize, pos: Pos2) -> bool {
-        let Some(d) = self.doc().filter(|d| native(d)) else { return false };
+    /// Asks the program about the name under the mouse, if it is paused.
+    pub fn hover_value(&mut self, at: usize, pos: Pos2) {
+        let Some(d) = self.doc().filter(|d| native(d)) else { return };
         let l = d.line_of(at);
-        let Some(e) = expression(&d.line_text(l), at - d.rope.line_to_char(l)) else { return false };
-        let Some(s) = self.debug.session.as_ref().filter(|s| s.paused()) else { return false };
+        let Some(e) = expression(&d.line_text(l), at - d.rope.line_to_char(l)) else { return };
+        let Some(s) = self.debug.session.as_ref().filter(|s| s.paused()) else { return };
         s.debugger.order(Order::Look(e.clone()));
         self.debug.look = Some((e, pos, at));
-        true
     }
 
     // ---- the panel ----
@@ -502,7 +570,8 @@ impl App {
         let faint = |c: egui::Color32| if s.paused() { c } else { c.gamma_multiply(0.5) };
         let h = ui.text_style_height(&egui::TextStyle::Body) + 4.0;
         ui.spacing_mut().item_spacing.y = 0.0;
-        let mut open = None;
+        let (mut open, mut give, mut stop) = (None, None, false);
+        let changing = &mut self.debug.changing;
         ScrollArea::vertical().id_salt("variables").auto_shrink(false).show_rows(ui, h, s.vars.len(), |ui, range| {
             for n in range {
                 let v = &s.vars[n];
@@ -517,21 +586,51 @@ impl App {
                     look::icon(&p, x, 8.0, faint(t.muted()), if o { look::DOWN } else { look::RIGHT });
                 }
                 let a = p.text(x + vec2(10.0, 0.0), Align2::LEFT_CENTER, &v.name, font.clone(), faint(t.accent));
+                if let Some((_, text, fresh)) = changing.as_mut().filter(|c| c.0 == n) {
+                    let eq = p.text(a.right_center(), Align2::LEFT_CENTER, " = ", font.clone(), t.fg);
+                    let room = egui::Rect::from_min_max(egui::pos2(eq.max.x, rect.min.y), egui::pos2(rect.max.x.min(eq.max.x + 320.0), rect.max.y));
+                    let field = ui.put(room, egui::TextEdit::singleline(text).font(font).margin(egui::Margin::symmetric(4, 0)));
+                    if std::mem::take(fresh) {
+                        field.request_focus();
+                        let all = egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(text.chars().count()));
+                        let mut s = egui::TextEdit::load_state(ui.ctx(), field.id).unwrap_or_default();
+                        s.cursor.set_char_range(Some(all));
+                        s.store(ui.ctx(), field.id);
+                    } else if field.lost_focus() {
+                        // Enter gives it, anything else leaves it as it was.
+                        stop = true;
+                        give = ui.input(|i| i.key_pressed(Key::Enter)).then(|| (n, text.clone()));
+                    }
+                    continue;
+                }
                 let value = if v.value.is_empty() { String::new() } else { format!(" = {}", v.value) };
                 let a = p.text(a.right_center(), Align2::LEFT_CENTER, value, font.clone(), faint(t.fg));
                 p.text(a.right_center() + vec2(12.0, 0.0), Align2::LEFT_CENTER, &v.kind, font, faint(t.muted()));
+                let mut change = !v.fixed && v.open.is_none() && r.double_clicked();
                 r.context_menu(|ui| {
+                    if ui.add_enabled(!v.fixed, egui::Button::new("Change value…")).clicked() {
+                        change = true;
+                        ui.close();
+                    }
                     if ui.button("Copy value").clicked() {
                         ui.ctx().copy_text(v.value.clone());
                         ui.close();
                     }
                 });
-                if r.clicked() && v.open.is_some() {
+                if change && s.running.is_none() {
+                    *changing = Some((n, written(&v.value), true));
+                    ui.ctx().request_repaint();
+                } else if r.clicked() && v.open.is_some() {
                     open = Some(n);
                 }
             }
         });
-        if let Some(n) = open.filter(|_| s.paused()) {
+        if stop {
+            *changing = None;
+        }
+        if let Some((n, text)) = give.filter(|_| s.paused()) {
+            s.debugger.order(Order::Set(n, text));
+        } else if let Some(n) = open.filter(|_| s.paused()) {
             s.debugger.order(Order::Expand(n));
         }
     }
@@ -542,21 +641,30 @@ impl App {
             ui.label(RichText::new(format!("No breakpoints. Click left of a line number in {}, or press F9, then choose Debug.", language::debugged().replace(" and ", " or "))).color(t.muted()));
             return;
         }
-        let (mut go, mut gone) = (None, None);
+        let (mut go, mut gone, mut ask) = (None, None, None);
         ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             for (n, p) in self.debug.points.iter().enumerate() {
-                let r = look::line(ui, t, Some((Icon::Dot, t.red())), &format!("{}:{}", self.rel(&p.0), p.1 + 1), "", false);
+                let r = look::line(ui, t, Some((Icon::Dot, t.red())), &format!("{}:{}{}", self.rel(&p.at.0), p.at.1 + 1, if p.when.is_empty() { String::new() } else { format!("   if {}", p.when) }), "", false);
+                r.context_menu(|ui| {
+                    if ui.button("Condition…").clicked() {
+                        ask = Some(p.clone());
+                        ui.close();
+                    }
+                });
                 let x = egui::Rect::from_center_size(r.rect.right_center() - vec2(16.0, 0.0), vec2(20.0, 20.0));
                 let b = ui.interact(x, r.id.with("x"), Sense::click()).on_hover_text("Remove");
                 look::icon(ui.painter(), x.center(), 8.0, if b.hovered() { t.fg } else { t.muted() }, look::CLOSE);
                 if b.clicked() {
                     gone = Some(n);
                 } else if r.clicked() {
-                    go = Some(p.clone());
+                    go = Some(p.at.clone());
                 }
             }
         });
+        if ask.is_some() {
+            self.debug.asking = ask;
+        }
         if let Some(n) = gone {
             self.debug.points.remove(n);
             self.points_changed();
@@ -586,6 +694,11 @@ mod tests {
         assert_eq!(shifted(5, (2, true, 2, 0)), 3);
         assert_eq!(shifted(5, (3, false, 4, 0)), 3);
         assert_eq!(shifted(5, (6, true, 2, 0)), 5);
+    }
+
+    #[test]
+    fn values_are_offered_as_they_are_written() {
+        assert_eq!(["7", "Angry (1)", "0x7ff6 : \"ann (2)\"", "-1.5"].map(written), ["7", "Angry", "0x7ff6", "-1.5"]);
     }
 
     #[test]

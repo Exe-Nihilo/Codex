@@ -1,16 +1,91 @@
-//! Git and Diversion, through their own command line tools.
+//! Git and Diversion, through their own command line tools. Their plugins say
+//! where those are, and a project can choose between them.
 
-use crate::project::command;
+use crate::{
+    config,
+    json::Json,
+    language,
+    plugins::{Plugin, list, text},
+    project::command,
+};
 use std::{
     io::Write,
     path::{Path, PathBuf},
     process::Stdio,
+    sync::Arc,
 };
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Vcs {
     Git,
     Diversion,
+}
+
+/// What a plugin says about source control.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Source {
+    pub kind: Vcs,
+    /// A file or folder that a repository has.
+    found_by: Vec<String>,
+    pub run: String,
+    /// The command that installs it.
+    pub get: String,
+}
+
+impl Source {
+    pub fn read(j: &Json) -> Result<Option<Self>, String> {
+        let j = j.get("source_control");
+        if j.is_null() {
+            return Ok(None);
+        }
+        let kind = match text(j, "reader").as_str() {
+            "git" => Vcs::Git,
+            "diversion" => Vcs::Diversion,
+            other => return Err(format!("There is no source control reader called \"{other}\", only git and diversion")),
+        };
+        let s = Self { kind, found_by: list(j, "found_by"), run: text(j, "run"), get: text(j, "get") };
+        if s.run.is_empty() || s.found_by.is_empty() {
+            return Err("Source control needs a program to \"run\" and \"found_by\", what a repository has".into());
+        }
+        Ok(Some(s))
+    }
+
+    /// Whether this folder is in such a repository.
+    pub fn holds(&self, root: &Path) -> bool {
+        let here = |p: &Path| self.found_by.iter().any(|f| p.join(f).exists());
+        // Git also works from a folder inside of one.
+        if self.kind == Vcs::Git { root.ancestors().any(here) } else { here(root) }
+    }
+}
+
+/// The plugins for source control that are on.
+pub fn sources() -> Vec<(Arc<Plugin>, Source)> {
+    language::on().iter().filter_map(|p| Some((p.clone(), p.source.clone()?))).collect()
+}
+
+/// What each project uses, if someone chose.
+fn file() -> PathBuf {
+    config::dir().join("source-control.json")
+}
+
+/// Uses the plugin with this id for a project from now on. Empty = none.
+pub fn choose(root: &Path, id: &str) -> std::io::Result<()> {
+    let mut j = config::read_json(&file());
+    j.set(&[&root.to_string_lossy()], id.into());
+    config::write_json(&file(), &j)
+}
+
+fn pick(all: &[(Arc<Plugin>, Source)], chosen: Option<&str>, root: &Path) -> Option<Vcs> {
+    if chosen == Some("") {
+        return None;
+    }
+    let here = |s: &&(Arc<Plugin>, Source)| s.1.holds(root);
+    all.iter().filter(here).find(|s| Some(s.0.id.as_str()) == chosen).or_else(|| all.iter().find(here)).map(|s| s.1.kind)
+}
+
+/// "~/x" is in the user's folder.
+pub fn at_home(program: &str) -> PathBuf {
+    program.strip_prefix("~/").map_or_else(|| program.into(), |p| config::home().join(p))
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -84,24 +159,18 @@ fn parse_dv(out: &str, is_dir: impl Fn(&str) -> bool) -> Status {
 }
 
 impl Vcs {
-    /// Diversion wins when a folder has both, since an old .git is often left behind.
+    /// What was chosen for this folder, or else the first that fits.
     pub fn detect(root: &Path) -> Option<Self> {
-        if root.join(".diversion").exists() {
-            Some(Self::Diversion)
-        } else {
-            root.ancestors().any(|p| p.join(".git").exists()).then_some(Self::Git)
-        }
+        pick(&sources(), config::read_json(&file()).get(&root.to_string_lossy()).str(), root)
     }
 
     pub fn name(self) -> &'static str {
-        if self == Self::Git { "git" } else { "diversion" }
+        if self == Self::Git { "Git" } else { "Diversion" }
     }
 
     fn run(self, root: &Path, args: &[&str], input: Option<&str>) -> Result<String, String> {
-        let exe = match self {
-            Self::Git => PathBuf::from("git"),
-            Self::Diversion => crate::config::home().join(".diversion/bin").join(if cfg!(windows) { "dv.exe" } else { "dv" }),
-        };
+        let (_, s) = sources().into_iter().find(|s| s.1.kind == self).ok_or_else(|| format!("{} is switched off in Settings > Plugins", self.name()))?;
+        let exe = at_home(&s.run);
         let mut c = command(&exe);
         c.args(args).current_dir(root).env("GIT_TERMINAL_PROMPT", "0").stdout(Stdio::piped()).stderr(Stdio::piped());
         if input.is_some() {
@@ -232,6 +301,25 @@ mod tests {
     use std::fs;
 
     #[test]
+    fn a_project_can_choose() {
+        let dir = std::env::temp_dir().join(format!("codex-sources-{}", std::process::id()));
+        fs::create_dir_all(dir.join("sub")).unwrap();
+        let all = sources();
+        assert_eq!(all.iter().map(|s| s.0.id.as_str()).collect::<Vec<_>>(), ["diversion", "git"]);
+        assert_eq!(pick(&all, Some("git"), &dir), None);
+        fs::create_dir(dir.join(".git")).unwrap();
+        assert_eq!((pick(&all, None, &dir), pick(&all, None, &dir.join("sub"))), (Some(Vcs::Git), Some(Vcs::Git)));
+        // One that isn't there can't be used.
+        assert_eq!(pick(&all, Some("diversion"), &dir), Some(Vcs::Git));
+        fs::create_dir(dir.join(".diversion")).unwrap();
+        assert_eq!(pick(&all, None, &dir), Some(Vcs::Diversion));
+        assert_eq!((pick(&all, Some("git"), &dir), pick(&all, Some(""), &dir)), (Some(Vcs::Git), None));
+        // Or one that is switched off.
+        assert_eq!(pick(&all[1..], Some("diversion"), &dir), Some(Vcs::Git));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn reads_diversion_status() {
         let out = "In repo X dv.repo.1\nOn branch main dv.branch.1\nListing first modified paths out of total: 3\nNew:\n\t Content/Poses\n\t Content/Poses/A b.uasset\nModified:\n\t Source\\X.cpp\nDeleted:\n\t old.h\n";
         let s = parse_dv(out, |p| p == "Content/Poses");
@@ -242,7 +330,7 @@ mod tests {
 
     #[test]
     fn git_commits_only_what_was_picked() {
-        let dir = std::env::temp_dir().join(format!("grimoire-git-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("codex-git-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("sub")).unwrap();
         let g = Vcs::Git;

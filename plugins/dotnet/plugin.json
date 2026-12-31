@@ -1,0 +1,29 @@
+{
+  "name": ".NET",
+  "kind": "framework",
+  "about": "Solutions, web apps and Blazor: builds, runs and tests. Code help comes from C#",
+  "languages": [
+    { "files": ["sln"], "like": "text", "icon": ".N", "colour": "magenta" },
+    { "files": ["slnx"], "like": "html", "icon": ".N", "colour": "magenta" },
+    { "files": ["csproj", "fsproj"], "like": "html", "icon": "C#", "colour": "magenta" },
+    { "files": ["razor", "cshtml"], "like": "razor", "id": "aspnetcorerazor", "icon": "@", "colour": "magenta", "regions": ["#region", "#endregion"] }
+  ],
+  "project": {
+    "found_by": ["*.slnx", "*.sln", "*.csproj"],
+    "reader": "dotnet",
+    "tasks": [
+      { "name": "Build solution", "run": "dotnet", "args": ["build", "{file}"] },
+      { "name": "Run tests", "run": "dotnet", "args": ["test", "{file}"] },
+      { "name": "Run {package}", "each": "program", "run": "dotnet", "args": ["run", "--project", "{program}"] },
+      { "name": "Watch {package}", "each": "program", "run": "dotnet", "args": ["watch", "--project", "{program}"] },
+      { "name": "Docker Compose", "run_menu": "only", "needs": "docker-compose.yml", "run": "docker", "args": ["compose", "up", "--build"] },
+      { "name": "All tests", "run_menu": "only", "run": "dotnet", "args": ["test", "{file}"] },
+      { "name": "Build {name}", "each": "project", "files": ["csproj", "fsproj"], "run": "dotnet", "args": ["build", "{file}"] },
+      { "name": "Clean {name}", "each": "project", "files": ["csproj", "fsproj"], "run": "dotnet", "args": ["clean", "{file}"] }
+    ]
+  },
+  "snippets": [
+    { "files": ["razor"], "key": "param", "text": "[Parameter] public $0 { get; set; }" },
+    { "files": ["razor"], "key": "inj", "text": "@inject $0" }
+  ]
+}

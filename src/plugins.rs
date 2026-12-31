@@ -1,8 +1,8 @@
-//! Plugins: a folder with a `plugin.json` in `~/.config/grimoire/plugins`. One
+//! Plugins: a folder with a `plugin.json` in `~/.config/codex/plugins`. One
 //! can add commands that run a program, programs to run after saving, snippets,
 //! and languages with their server and their projects. It holds no code of its
 //! own, and does nothing until it is switched on in the settings. A few come
-//! with Grimoire, written the same way. Those are on until switched off.
+//! with Codex, written the same way. Those are on until switched off.
 
 use crate::{
     app::{App, Msg},
@@ -11,7 +11,9 @@ use crate::{
     json::Json,
     language::{self, Language, Project, Server},
     project::{Task, command},
-    syntax::Lang,
+    templates::{Classes, Template},
+    vcs::Source,
+    syntax::{Lang, Palette},
 };
 use std::{
     fs,
@@ -151,10 +153,18 @@ pub struct Plugin {
     pub on_save: Vec<Command>,
     pub snippets: Vec<Snippet>,
     pub languages: Vec<Language>,
+    /// Whose colours its languages have, unless the settings say another.
+    pub palette: Palette,
+    /// Builds on languages that other plugins bring.
+    pub framework: bool,
     pub settings: Vec<Setting>,
     pub server: Option<Server>,
     pub project: Option<Project>,
-    /// Comes with Grimoire.
+    pub source: Option<Source>,
+    pub templates: Vec<Template>,
+    /// What new files can build on.
+    pub classes: Option<Classes>,
+    /// Comes with Codex.
     pub built_in: bool,
     /// Why it can't be used.
     pub problem: String,
@@ -162,12 +172,23 @@ pub struct Plugin {
 
 /// The tag of a plugin that brings one.
 pub const LANGUAGE: &str = "Language";
+pub const FRAMEWORK: &str = "Framework";
+pub const SOURCE: &str = "Source control";
 
-/// Those that come with Grimoire: (id, file).
-pub const BUILT_IN: [(&str, &str); 3] = [("cpp", include_str!("../plugins/cpp/plugin.json")), ("csharp", include_str!("../plugins/csharp/plugin.json")), ("rust", include_str!("../plugins/rust/plugin.json"))];
+/// One that comes with Codex: its id, its file and its picture.
+type BuiltIn = (&'static str, &'static str, &'static [u8]);
+
+macro_rules! built_in {
+    ($($id:literal),*) => { [$(($id, include_str!(concat!("../plugins/", $id, "/plugin.json")), include_bytes!(concat!("../plugins/", $id, "/logo.png")))),*] };
+}
+
+/// Those that come with Codex: (id, file).
+/// A folder may fit more than one. Unreal makes solutions too, so it goes first.
+/// So does Diversion, since an old .git is often left behind.
+pub const BUILT_IN: [BuiltIn; 7] = built_in!["unreal", "dotnet", "diversion", "git", "cpp", "csharp", "rust"];
 
 pub fn built_in(answers: &Answers) -> Vec<Plugin> {
-    BUILT_IN.iter().map(|(id, text)| Plugin { built_in: true, ..Plugin::parse(id, text, answers) }).collect()
+    BUILT_IN.iter().map(|(id, text, _)| Plugin { built_in: true, ..Plugin::parse(id, text, answers) }).collect()
 }
 
 /// What people chose, as "plugin.key".
@@ -188,7 +209,7 @@ pub fn endings(j: &Json) -> Vec<String> {
     list(j, "files").iter().map(|f| f.trim_start_matches(['*', '.']).to_owned()).collect()
 }
 
-fn fits(files: &[String], path: Option<&Path>) -> bool {
+pub fn fits(files: &[String], path: Option<&Path>) -> bool {
     files.is_empty() || path.and_then(|p| p.extension()).is_some_and(|e| files.iter().any(|f| e.eq_ignore_ascii_case(f)))
 }
 
@@ -197,7 +218,7 @@ impl Plugin {
         match Json::parse(text.trim_start_matches('\u{feff}')) {
             Some(mut j) => {
                 let settings = Setting::read(&j);
-                let keys: Vec<_> = settings.iter().flatten().map(|s| (format!("{{set.{}}}", s.key), answers.get(&format!("{id}.{}", s.key)).unwrap_or(&s.usual).clone())).collect();
+                let keys: Vec<_> = settings.iter().flatten().map(|s| (format!("{{set.{}}}", s.key), answers.get(&format!("{id}.{}", s.key)).filter(|a| s.ask != Ask::File || !a.trim().is_empty()).unwrap_or(&s.usual).clone())).collect();
                 answer(&mut j, &keys.iter().map(|k| (k.0.as_str(), k.1.clone())).collect::<Vec<_>>(), false);
                 let mut p = Self::read(id, &j);
                 match settings {
@@ -211,7 +232,7 @@ impl Plugin {
     }
 
     pub fn read(id: &str, j: &Json) -> Self {
-        let mut p = Self { id: id.into(), name: text(j, "name"), about: text(j, "about"), ..Self::default() };
+        let mut p = Self { id: id.into(), name: text(j, "name"), about: text(j, "about"), framework: text(j, "kind") == "framework", ..Self::default() };
         if p.name.is_empty() {
             p.name = id.into();
         }
@@ -253,8 +274,15 @@ impl Plugin {
                 return Err(format!("It asks for a setting called \"{s}\", but has none"));
             }
             p.languages = Language::read(j)?;
+            let colours = text(j, "code_colours");
+            if !colours.is_empty() {
+                p.palette = Palette::by_name(&colours).ok_or_else(|| format!("There are no code colours called \"{colours}\""))?;
+            }
             p.server = Server::read(j)?;
             p.project = Project::read(j, &p.name)?;
+            p.source = Source::read(j)?;
+            p.templates = Template::read(j)?;
+            p.classes = Classes::read(j)?;
             Ok(())
         })();
         if let Err(e) = more {
@@ -268,7 +296,7 @@ impl Plugin {
     pub fn summary(&self) -> String {
         let n = |n: usize, what: &str| (n > 0).then(|| format!("{n} {what}{}", if n == 1 { "" } else { "s" }));
         let saving = n(self.on_save.len(), "step").map(|s| s + " after saving");
-        let mut v: Vec<String> = [n(self.commands.len(), "command"), saving, n(self.snippets.len(), "snippet"), n(self.languages.len(), "file type"), n(self.project.as_ref().map_or(0, |p| p.programs().count()), "task")].into_iter().flatten().collect();
+        let mut v: Vec<String> = [n(self.commands.len(), "command"), saving, n(self.snippets.len(), "snippet"), n(self.templates.len(), "template"), n(self.languages.len(), "file type"), n(self.project.as_ref().map_or(0, |p| p.count()), "task")].into_iter().flatten().collect();
         let programs = self.programs();
         if !programs.is_empty() {
             v.push(format!("runs {}", programs.join(", ")));
@@ -278,7 +306,7 @@ impl Plugin {
 
     /// Every program it may start.
     pub fn programs(&self) -> Vec<&str> {
-        let mut v: Vec<&str> = self.commands.iter().chain(&self.on_save).map(|c| c.run.as_str()).chain(self.server.iter().map(|s| s.run.as_str())).chain(self.project.iter().flat_map(|p| p.programs())).collect();
+        let mut v: Vec<&str> = self.commands.iter().chain(&self.on_save).map(|c| c.run.as_str()).chain(self.server.iter().map(|s| s.run.as_str())).chain(self.source.iter().map(|s| s.run.as_str())).chain(self.project.iter().flat_map(|p| p.programs())).collect();
         v.sort();
         v.dedup();
         v
@@ -286,7 +314,7 @@ impl Plugin {
 
     /// Brings a whole language, not just colours for some files.
     pub fn is_language(&self) -> bool {
-        !self.languages.is_empty() && (self.server.is_some() || self.project.is_some())
+        !self.framework && !self.languages.is_empty() && (self.server.is_some() || self.project.is_some())
     }
 
     /// All that a search looks through, in small letters.
@@ -295,10 +323,45 @@ impl Plugin {
         format!("{} {} {} {} {}", self.name, self.about, self.brings().join(" "), self.summary(), endings.join(" ")).to_lowercase()
     }
 
+    /// A copy of what Codex once offered to add, and now does by itself.
+    fn outdated(&self, own: &[Plugin]) -> bool {
+        ["snippets", "git-extras"].contains(&self.id.as_str())
+            && self.problem.is_empty()
+            && self.on_save.is_empty()
+            && self.languages.is_empty()
+            && self.server.is_none()
+            && self.project.is_none()
+            && self.snippets.iter().all(|s| own.iter().flat_map(|p| &p.snippets).any(|o| (&o.key, &o.text) == (&s.key, &s.text)))
+            && self.commands.iter().all(|c| own.iter().flat_map(|p| &p.commands).any(|o| (&o.name, &o.args) == (&c.name, &c.args)))
+    }
+
+    /// Whether its snippets belong in this file. Those of Unreal don't in
+    /// other C++.
+    pub fn snippets_for<'a>(&'a self, path: Option<&'a Path>, project: &crate::project::Kind) -> impl Iterator<Item = &'a Snippet> + use<'a> {
+        let here = !self.framework || matches!(project, crate::project::Kind::Plugin { plugin, .. } if plugin.id == self.id);
+        self.snippets.iter().filter(move |s| here && fits(&s.files, path))
+    }
+
+    /// Its picture, as a PNG file.
+    pub fn logo(&self) -> Option<Vec<u8>> {
+        if self.built_in {
+            return BUILT_IN.iter().find(|b| b.0 == self.id).map(|b| b.2.to_vec());
+        }
+        let file = dir().join(&self.id).join("logo.png");
+        // Anything larger isn't meant for a small square.
+        fs::metadata(&file).ok().filter(|m| m.len() < 1 << 20).and_then(|_| fs::read(file).ok())
+    }
+
     /// What it is, in a word or two each. A language says it all.
     pub fn brings(&self) -> Vec<&'static str> {
         if self.is_language() {
             return vec![LANGUAGE];
+        }
+        if self.framework {
+            return vec![FRAMEWORK];
+        }
+        if self.source.is_some() {
+            return vec![SOURCE];
         }
         let all = [
             (self.server.is_some(), "Code help"),
@@ -306,18 +369,14 @@ impl Plugin {
             (!self.commands.is_empty(), "Commands"),
             (!self.on_save.is_empty(), "After saving"),
             (!self.snippets.is_empty(), "Snippets"),
+            (!self.templates.is_empty(), "Templates"),
             (!self.languages.is_empty(), "Colours"),
         ];
         all.into_iter().filter(|a| a.0).map(|a| a.1).collect()
     }
 }
 
-/// Those that can be added with a click and aren't there yet.
-pub fn ready(have: &[Plugin]) -> Vec<Plugin> {
-    EXAMPLES.iter().filter(|e| !have.iter().any(|p| p.id == e.0)).map(|(id, text)| Plugin::parse(id, text, &Answers::new())).collect()
-}
-
-/// Every plugin, also those that are off. Those of Grimoire come first.
+/// Every plugin, also those that are off. Those of Codex come first.
 pub fn all(answers: &Answers) -> Vec<Plugin> {
     let mut v: Vec<Plugin> = fs::read_dir(dir())
         .into_iter()
@@ -329,13 +388,15 @@ pub fn all(answers: &Answers) -> Vec<Plugin> {
             let mut p = Plugin::parse(&id, &text, answers);
             // Otherwise it would be on without anyone having said so.
             if taken(&id) {
-                p.problem = format!("Grimoire has a plugin called {id}. Give this folder another name");
+                p.problem = format!("Codex has a plugin called {id}. Give this folder another name");
             }
             Some(p)
         })
         .collect();
+    let own = built_in(answers);
+    v.retain(|p| !p.outdated(&own));
     v.sort_by_key(|p| p.name.to_lowercase());
-    v.splice(0..0, built_in(answers));
+    v.splice(0..0, own);
     v
 }
 
@@ -387,7 +448,7 @@ pub struct Answer {
 
 /// Puts a snippet in place of `r`. "$0" is where writing goes on, tabs become
 /// the file's own indentation.
-fn expand(d: &mut Doc, r: Range<usize>, text: &str) {
+pub fn expand(d: &mut Doc, r: Range<usize>, text: &str) {
     let line = d.line_text(d.line_of(r.start));
     let pad: String = line.chars().take_while(|c| *c == ' ' || *c == '\t').collect();
     let text = text.replace("\r\n", "\n").replace('\t', &d.indent_unit()).replace('\n', &format!("\n{pad}"));
@@ -404,6 +465,9 @@ impl App {
         if new.iter().eq(self.plugins.iter().map(|p| &**p)) {
             return;
         }
+        // Another build configuration is no reason to read all code again.
+        let known = |v: &mut dyn Iterator<Item = &Plugin>| v.map(|p| (p.id.clone(), p.server.clone(), p.languages.clone(), p.project.as_ref().map(|j| (j.reader, j.signs().to_vec(), j.show().to_vec())))).collect::<Vec<_>>();
+        let changed = known(&mut new.iter()) != known(&mut self.plugins.iter().map(|p| &**p));
         self.plugins = new.into_iter().map(Arc::new).collect();
         language::set(self.plugins.clone());
         // What is open may be something else now.
@@ -413,17 +477,22 @@ impl App {
         if let Some(root) = self.root.clone() {
             self.project = crate::project::detect(&root);
             self.solution = crate::solution::Solution::read(&self.project, &root);
-            self.listing.clear();
             self.find_runs();
-            self.reindex();
-            self.restart_intel();
+            self.find_source();
+            if changed {
+                self.listing.clear();
+                self.reindex();
+                self.restart_intel();
+            }
         }
     }
 
     /// Commands of plugins that fit the open file: (name, keys, plugin, number).
     pub fn plugin_commands(&self) -> Vec<(String, String, String, usize)> {
         let path = self.docs.iter().find(|d| Some(d.id) == self.active).and_then(|d| d.path.as_deref());
-        self.plugins.iter().flat_map(|p| p.commands.iter().enumerate().filter(|c| fits(&c.1.files, path)).map(|(n, c)| (format!("{}: {}", p.name, c.name), c.keys.clone(), p.id.clone(), n))).collect()
+        // Those for Git make no sense while Diversion is used.
+        let fit = self.plugins.iter().filter(|p| p.source.as_ref().is_none_or(|s| Some(s.kind) == self.changes.vcs));
+        fit.flat_map(|p| p.commands.iter().enumerate().filter(|c| fits(&c.1.files, path)).map(|(n, c)| (format!("{}: {}", p.name, c.name), c.keys.clone(), p.id.clone(), n))).collect()
     }
 
     fn fill(&mut self, args: &[String]) -> Vec<String> {
@@ -509,16 +578,19 @@ impl App {
     /// Tab after a snippet's name. False if there is none.
     pub fn snippet(&mut self) -> bool {
         let plugins = std::mem::take(&mut self.plugins);
+        let project = std::mem::take(&mut self.project);
         let done = self.doc().is_some_and(|d| {
             let r = d.word_at(d.cursor).start..d.cursor;
             if r.is_empty() || !d.selection().is_empty() || d.readonly.is_some() {
                 return false;
             }
             let word = d.rope.slice(r.clone()).to_string();
-            let found = plugins.iter().flat_map(|p| &p.snippets).find(|s| s.key == word && fits(&s.files, d.path.as_deref()));
+            let path = d.path.clone();
+            let found = plugins.iter().flat_map(|p| p.snippets_for(path.as_deref(), &project)).find(|s| s.key == word);
             found.map(|s| expand(d, r, &s.text)).is_some()
         });
         self.plugins = plugins;
+        self.project = project;
         if done {
             self.last_edit = Instant::now();
             self.intel.popup = None;
@@ -563,42 +635,6 @@ pub const NEW: &str = r#"{
 }
 "#;
 
-/// Ready-made ones to add with a click: (folder, file).
-pub const EXAMPLES: [(&str, &str); 2] = [
-    (
-        "snippets",
-        r#"{
-  "name": "Snippets for C#, Razor and Unreal",
-  "about": "Type a short name such as prop, cw, upro or ufun and press Tab",
-  "snippets": [
-    { "files": ["cs", "razor"], "key": "prop", "text": "public $0 { get; set; }" },
-    { "files": ["cs", "razor"], "key": "cw", "text": "Console.WriteLine($0);" },
-    { "files": ["cs", "razor"], "key": "foreach", "text": "foreach (var item in $0)\n{\n}" },
-    { "files": ["cs", "razor"], "key": "tryc", "text": "try\n{\n\t$0\n}\ncatch (Exception e)\n{\n}" },
-    { "files": ["cs", "razor"], "key": "task", "text": "public async Task $0()\n{\n}" },
-    { "files": ["razor"], "key": "param", "text": "[Parameter] public $0 { get; set; }" },
-    { "files": ["razor"], "key": "inj", "text": "@inject $0" },
-    { "files": ["h"], "key": "upro", "text": "UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = \"$0\")\n" },
-    { "files": ["h"], "key": "ufun", "text": "UFUNCTION(BlueprintCallable, Category = \"$0\")\n" },
-    { "files": ["cpp", "h"], "key": "ulog", "text": "UE_LOG(LogTemp, Log, TEXT(\"$0\"));" },
-    { "files": ["cpp", "h"], "key": "fori", "text": "for (int32 i = 0; i < $0; ++i)\n{\n}" }
-  ]
-}
-"#,
-    ),
-    (
-        "git-extras",
-        r#"{
-  "name": "Git extras",
-  "about": "Who wrote each line, and the history of the open file",
-  "commands": [
-    { "name": "Who wrote this file", "run": "git", "args": ["blame", "--date=short", "--", "{file}"], "output": "tab" },
-    { "name": "History of this file", "run": "git", "args": ["log", "--follow", "--date=short", "--pretty=%h  %ad  %an  %s", "--", "{file}"], "output": "tab" }
-  ]
-}
-"#,
-    ),
-];
 
 #[cfg(test)]
 mod tests {
@@ -608,11 +644,16 @@ mod tests {
     fn plugins_are_read_and_checked() {
         let usual = Answers::new();
         let rust = built_in(&usual).pop().unwrap();
-        for p in ready(&[]) {
-            assert!(p.problem.is_empty() && !p.about.is_empty() && !p.brings().is_empty(), "{}: {}", p.id, p.problem);
+        assert_eq!(built_in(&usual).iter().map(|p| p.brings()[0]).collect::<Vec<_>>(), [FRAMEWORK, FRAMEWORK, SOURCE, SOURCE, LANGUAGE, LANGUAGE, LANGUAGE]);
+        for p in built_in(&usual) {
+            let logo = eframe::icon_data::from_png_bytes(&p.logo().unwrap()).unwrap();
+            assert_eq!((logo.width, logo.height, p.about.is_empty()), (128, 128, false), "{}", p.id);
         }
-        assert_eq!(ready(&ready(&[])), []);
-        assert!(built_in(&usual).iter().all(|p| p.brings() == [LANGUAGE]));
+        // What was once added with a click is built in, unless it was changed.
+        let own = built_in(&usual);
+        let old = |t: &str| Plugin::read("snippets", &Json::parse(t).unwrap()).outdated(&own);
+        assert!(old(r#"{"snippets": [{"key": "cw", "text": "Console.WriteLine($0);"}]}"#));
+        assert!(!old(r#"{"snippets": [{"key": "cw", "text": "mine"}]}"#) && !old(r#"{"commands": [{"name": "a", "run": "b"}]}"#));
         assert!([".rs", "cargo", "language"].iter().all(|w| rust.words().contains(w)));
         let tags = |t: &str| Plugin::read("x", &Json::parse(t).unwrap()).brings();
         assert_eq!(tags(r#"{"languages": [{"files": ["x"], "like": "json"}], "snippets": [{"key": "a", "text": "b"}]}"#), ["Snippets", "Colours"]);
@@ -652,10 +693,12 @@ mod tests {
         }
         // Those of the languages keep saying what they always said.
         let all = built_in(&Answers::new());
-        assert_eq!(all[0].server.as_ref().unwrap().args, ["--background-index=true", "--header-insertion=never", "-j=4", "--limit-results=100"]);
-        assert_eq!(all[2].server.as_ref().unwrap().options.get("check").get("command").str(), Some("check"));
+        assert_eq!(all[4].server.as_ref().unwrap().args, ["--background-index=true", "--header-insertion=never", "--fallback-style=Microsoft", "-j=4", "--limit-results=100"]);
+        assert_eq!(all[6].server.as_ref().unwrap().options.get("check").get("command").str(), Some("check"));
         let clippy = built_in(&[("rust.check".to_owned(), "clippy".to_owned())].into());
-        assert_eq!(clippy[2].server.as_ref().unwrap().options.get("check").get("command").str(), Some("clippy"));
+        let git = |v: &str| built_in(&[("git.program".to_owned(), v.to_owned())].into()).remove(3).source.unwrap().run;
+        assert_eq!((git("C:/g/git.exe").as_str(), git(" ").as_str()), ("C:/g/git.exe", "git"));
+        assert_eq!(clippy[6].server.as_ref().unwrap().options.get("check").get("command").str(), Some("clippy"));
     }
 
     #[test]

@@ -15,7 +15,7 @@ pub struct Line {
     pub severity: u8,
     pub link: Option<(PathBuf, usize, usize)>,
     pub url: Option<String>,
-    /// From Grimoire, not from the program.
+    /// From Codex, not from the program.
     pub note: bool,
 }
 

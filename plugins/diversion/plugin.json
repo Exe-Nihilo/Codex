@@ -1,0 +1,12 @@
+{
+  "name": "Diversion",
+  "about": "Commits and history with Diversion, made for games and large files",
+  "settings": [
+    { "key": "program", "type": "file", "name": "dv", "about": "The program behind it", "default": "~/.diversion/bin/dv" }
+  ],
+  "source_control": {
+    "reader": "diversion",
+    "found_by": [".diversion"],
+    "run": "{set.program}"
+  }
+}

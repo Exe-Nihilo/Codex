@@ -2,12 +2,19 @@
   "name": "C#",
   "about": "Code help for C# files in .NET projects",
   "languages": [
-    { "files": ["cs"], "like": "csharp", "icon": "C#", "colour": "green" }
+    { "files": ["cs"], "like": "csharp", "icon": "C#", "colour": "green", "regions": ["#region", "#endregion"] }
   ],
   "server": {
     "name": "csharp-ls",
     "run": "csharp-ls",
     "reader": "dotnet",
     "get": "dotnet tool install --global csharp-ls"
-  }
+  },
+  "snippets": [
+    { "files": ["cs", "razor"], "key": "prop", "text": "public $0 { get; set; }" },
+    { "files": ["cs", "razor"], "key": "cw", "text": "Console.WriteLine($0);" },
+    { "files": ["cs", "razor"], "key": "foreach", "text": "foreach (var item in $0)\n{\n}" },
+    { "files": ["cs", "razor"], "key": "tryc", "text": "try\n{\n\t$0\n}\ncatch (Exception e)\n{\n}" },
+    { "files": ["cs", "razor"], "key": "task", "text": "public async Task $0()\n{\n}" }
+  ]
 }

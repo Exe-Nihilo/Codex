@@ -1,6 +1,7 @@
-//! Offers new versions of Grimoire itself, in a banner and in the settings.
+//! Offers new versions of Codex itself, in a pop-up and in the settings. While
+//! one is being installed, the status bar says so.
 //!
-//! A downloaded Grimoire gets them from its releases; that is done by the
+//! A downloaded Codex gets them from its releases; that is done by the
 //! `update` library, which also explains how a release is made. One that Cargo
 //! built in its own repository is behind when the code is newer than the
 //! program, and then builds itself again.
@@ -8,11 +9,12 @@
 use crate::{
     app::{App, Cmd, Msg},
     config,
-    look::{self, icon_button},
+    look,
     project::command,
-    theme::{Theme, mix},
+    theme::Theme,
 };
-use eframe::egui::{self, Align, Frame, Layout, Margin, Panel, RichText, Ui};
+use eframe::egui::{self, Align, Align2, Layout, RichText, Sense, Stroke, vec2};
+use master::Notice;
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -20,7 +22,7 @@ use std::{
 };
 use update::Release;
 
-const SITE: &str = "https://github.com/Exe-Nihilo/Grimoire";
+const SITE: &str = "https://github.com/Exe-Nihilo/Codex";
 /// The public half of the key that signs releases, printed by `sign new`.
 /// Only someone with the secret half can make an update that is accepted.
 const KEY: &str = "cbbb9a12a8fb7535948c70bd012d61c5e516c5e086fec77a133b096f8d12b0615688ca20a6a281230ae30f105d425ee33c0d78ec54dc16d0919eb4f033e2d68b";
@@ -45,14 +47,37 @@ enum State {
     /// Also why installing it didn't work, if it was tried.
     Found(Offer, Option<String>),
     Installing(Offer),
-    /// The new version is there the next time Grimoire starts.
+    /// The new version is there the next time Codex starts.
     Installed,
+}
+
+/// Where a window is, so that the new Codex opens in the same place.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Place {
+    /// Left, top, right and bottom, in pixels.
+    pub sides: [i32; 4],
+    pub maximised: bool,
+}
+
+impl Place {
+    /// As it is given to the new Codex, after `--at`.
+    fn text(&self) -> String {
+        let [l, t, r, b] = self.sides;
+        format!("{l} {t} {r} {b}{}", if self.maximised { " maximised" } else { "" })
+    }
+
+    pub fn read(text: &str) -> Option<Self> {
+        let mut words = text.split(' ');
+        let mut side = || words.next()?.parse::<i32>().ok();
+        let sides = [side()?, side()?, side()?, side()?];
+        (sides[0] < sides[2] && sides[1] < sides[3]).then(|| Self { sides, maximised: words.next() == Some("maximised") })
+    }
 }
 
 #[derive(Default)]
 pub struct Updates {
     state: State,
-    /// The banner was closed.
+    /// The pop-up was closed.
     hidden: bool,
     /// The answer to someone who asked.
     said: String,
@@ -61,6 +86,8 @@ pub struct Updates {
     started: Option<SystemTime>,
     /// Start again once this window is closed.
     pub restart: bool,
+    /// Where the window was as it closed, or, at the start, has to go.
+    pub place: Option<Place>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -78,10 +105,10 @@ pub enum News {
 }
 
 fn this() -> update::App {
-    let mut a = update::App { name: "grimoire".into(), version: env!("CARGO_PKG_VERSION").into(), site: SITE.into(), key: KEY.into() };
+    let mut a = update::App { name: "codex".into(), version: env!("CARGO_PKG_VERSION").into(), site: SITE.into(), key: KEY.into() };
     // "address key", to try updates out. Never in a finished program.
     if cfg!(debug_assertions)
-        && let Some((site, key)) = std::env::var("GRIMOIRE_UPDATES").ok().as_deref().and_then(|v| v.split_once(' '))
+        && let Some((site, key)) = std::env::var("CODEX_UPDATES").ok().as_deref().and_then(|v| v.split_once(' '))
     {
         (a.site, a.key) = (site.into(), key.into());
     }
@@ -93,15 +120,15 @@ fn exe() -> PathBuf {
 }
 
 /// The repository a program was built in, if it can build itself again:
-/// `<repository>/target/release/grimoire.exe`.
+/// `<repository>/target/release/codex.exe`.
 fn repository(exe: &Path) -> Option<PathBuf> {
     let release = exe.parent().filter(|d| d.ends_with("target/release"))?;
     let root = release.parent()?.parent()?;
     let about = fs::read_to_string(root.join("Cargo.toml")).ok()?;
-    about.lines().any(|l| l.trim() == "name = \"grimoire\"").then(|| root.to_owned())
+    about.lines().any(|l| l.trim() == "name = \"codex\"").then(|| root.to_owned())
 }
 
-/// Why this Grimoire can't be updated, if it can't.
+/// Why this Codex can't be updated, if it can't.
 fn blocked() -> Option<&'static str> {
     if !cfg!(windows) {
         Some("Only on Windows")
@@ -128,7 +155,7 @@ fn made_from(list: &str) -> Vec<PathBuf> {
 /// Compares a program with its code. `quiet`: how long the code has to be
 /// unchanged to count.
 fn compare(root: &Path, exe: &Path, started: Option<SystemTime>, quiet: Duration) -> Result<Found, String> {
-    let list = fs::read_to_string(exe.with_extension("d")).map_err(|e| format!("Can't tell what Grimoire was built from: {e}"))?;
+    let list = fs::read_to_string(exe.with_extension("d")).map_err(|e| format!("Can't tell what Codex was built from: {e}"))?;
     let built = changed(exe).ok_or("Can't find the program")?;
     let own = root.join("target");
     let files = made_from(&list).into_iter().filter(|f| !f.starts_with(&own)).chain([root.join("Cargo.toml"), root.join("Cargo.lock")]);
@@ -151,7 +178,7 @@ fn build(root: &Path, exe: &Path) -> Result<(), String> {
         let why = text.lines().find(|l| l.starts_with("error")).unwrap_or("Cargo stopped");
         return Err(format!("The new version can't be built. {why}"));
     }
-    let made = own.join("release").join("grimoire.exe");
+    let made = own.join("release").join("codex.exe");
     let data = fs::read(&made).map_err(|e| format!("Can't read the new version: {e}"))?;
     update::place(exe, &data)?;
     let _ = fs::copy(made.with_extension("d"), exe.with_extension("d"));
@@ -225,7 +252,7 @@ impl App {
             let done = match (&offer, repository(&exe())) {
                 (Offer::Release(r), _) => update::install(&this(), r, &exe()),
                 (Offer::Source, Some(root)) => build(&root, &exe()),
-                (Offer::Source, None) => Err("The code of Grimoire is gone".into()),
+                (Offer::Source, None) => Err("The code of Codex is gone".into()),
             };
             Msg::Updates(News::Installed(offer, done))
         });
@@ -243,32 +270,20 @@ impl App {
 
     /// When everything is saved and closed.
     pub fn start_again(&self) {
-        let _ = command(exe()).args(self.root.iter().filter(|_| !self.at_home)).spawn();
+        let mut c = command(exe());
+        c.args(self.root.iter().filter(|_| !self.at_home));
+        if let Some(p) = &self.updates.place {
+            c.args(["--at", &p.text()]);
+        }
+        let _ = c.spawn();
     }
 
-    /// Below the top bar, only while there is something to say.
-    pub fn update_banner(&mut self, ui: &mut Ui, t: &Theme) {
-        let Some((text, button)) = self.updates.banner() else { return };
-        let mut act = None;
-        let frame = Frame::new().fill(mix(t.bg, t.accent, 0.22)).corner_radius(t.radius()).inner_margin(Margin::symmetric(12, 0)).outer_margin(Margin::symmetric(8, 3));
-        Panel::top("update banner").exact_size(40.0).frame(frame).show_separator_line(false).show(ui, |ui| {
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if icon_button(ui, t, look::CLOSE, "Not now. Settings > Updates has it too", false, None).clicked() {
-                    self.updates.hidden = true;
-                }
-                match button {
-                    Some((name, does)) => {
-                        let b = egui::Button::new(RichText::new(name).strong().color(t.bg)).fill(t.accent);
-                        act = ui.add(b).clicked().then_some(does);
-                    }
-                    None => {
-                        ui.spinner();
-                    }
-                }
-                ui.with_layout(Layout::left_to_right(Align::Center), |ui| ui.add(egui::Label::new(&text).truncate()).on_hover_text(&text));
-            });
-        });
-        if let Some(does) = act {
+    /// Only while there is something to say.
+    pub fn update_notice(&mut self, ctx: &egui::Context, t: &Theme) {
+        let Some((n, does)) = self.updates.notice() else { return };
+        let (act, close) = show(ctx, t, &n);
+        self.updates.hidden |= close;
+        if let Some(does) = does.filter(|_| act) {
             self.run(does);
         }
     }
@@ -280,6 +295,40 @@ impl App {
             None => self.updates.note(),
         }
     }
+}
+
+/// Draws a notice in the corner above the status bar, as Sanctum's programs do.
+/// Returns whether its button and its cross were clicked.
+fn show(ctx: &egui::Context, t: &Theme, n: &Notice) -> (bool, bool) {
+    let (mut act, mut close) = (false, false);
+    let line = Stroke::new(t.shared.border, if n.bad { t.yellow() } else { t.accent });
+    // Below menus and questions, above everything else.
+    egui::Area::new(egui::Id::unique("notice")).order(egui::Order::Middle).anchor(Align2::RIGHT_BOTTOM, vec2(-Notice::AWAY, -Notice::AWAY - 22.0)).show(ctx, |ui| {
+        t.popup_frame(line, t.radius(), Notice::PAD as i8).show(ui, |ui| {
+            ui.set_width(Notice::WIDTH - 2.0 * Notice::PAD);
+            ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+                let (r, x) = ui.allocate_exact_size(vec2(20.0, 20.0), Sense::click());
+                if x.hovered() {
+                    ui.painter().rect_filled(r, t.small_radius(), t.hover());
+                }
+                look::icon(ui.painter(), r.center(), 9.0, if x.hovered() { t.fg } else { t.muted() }, look::CLOSE);
+                x.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Not now"));
+                close = x.on_hover_text("Not now. Settings > Updates has it too").clicked();
+                ui.with_layout(Layout::left_to_right(Align::Min), |ui| {
+                    ui.add_space(0.0);
+                    ui.add(egui::Label::new(RichText::new(&n.title).strong().color(if n.bad { t.yellow() } else { t.fg })).wrap());
+                });
+            });
+            ui.add(egui::Label::new(RichText::new(&n.text).color(t.muted())).wrap());
+            if !n.button.is_empty() {
+                ui.add_space(6.0);
+                ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+                    act = ui.add(egui::Button::new(RichText::new(&n.button).strong().color(t.bg)).fill(t.accent)).clicked();
+                });
+            }
+        });
+    });
+    (act, close)
 }
 
 impl Updates {
@@ -321,29 +370,59 @@ impl Updates {
         }
     }
 
-    fn banner(&self) -> Option<(String, Option<(&'static str, Cmd)>)> {
-        if self.hidden { None } else { self.words() }
+    /// For a look at the notices, with `--do "notice ready"`.
+    pub fn pretend(&mut self, what: &str) {
+        self.state = match what {
+            "found" => State::Found(Offer::Source, None),
+            "failed" => State::Found(Offer::Source, Some("The download is damaged, so it was not used".into())),
+            "installing" => State::Installing(Offer::Source),
+            _ => State::Installed,
+        };
     }
 
-    fn words(&self) -> Option<(String, Option<(&'static str, Cmd)>)> {
+    fn notice(&self) -> Option<(Notice, Option<Cmd>)> {
+        if self.hidden || self.busy().is_some() { None } else { self.words() }
+    }
+
+    /// What a new version waits for, in a word.
+    pub fn ready(&self) -> Option<&'static str> {
+        match self.state {
+            State::Found(..) => Some("Update"),
+            State::Installed => Some("Restart"),
+            _ => None,
+        }
+    }
+
+    /// What the status bar says is being done.
+    pub fn busy(&self) -> Option<&'static str> {
+        matches!(self.state, State::Installing(_)).then_some("Updating Codex…")
+    }
+
+    fn words(&self) -> Option<(Notice, Option<Cmd>)> {
+        let say = |title: &str, text: &str, button: &str| Notice { title: title.into(), text: text.into(), button: button.into(), ..Notice::default() };
+        const HOW: &str = "You can go on working while it installs";
         Some(match &self.state {
             State::None | State::Looking => return None,
-            State::Found(_, Some(why)) => (why.clone(), Some(("Try again", Cmd::Update))),
-            State::Found(Offer::Release(r), None) => (format!("Grimoire {} is available", r.version), Some(("Update now", Cmd::Update))),
-            State::Found(Offer::Source, None) => ("A new version of Grimoire is available".into(), Some(("Update now", Cmd::Update))),
-            State::Installing(_) => ("Updating Grimoire. You can go on working".into(), None),
-            State::Installed => ("The new version of Grimoire is ready".into(), Some(("Restart", Cmd::Restart))),
+            State::Found(_, Some(why)) => (Notice { bad: true, ..say("The update didn't work", why, "Try again") }, Some(Cmd::Update)),
+            State::Found(Offer::Release(r), None) => (say(&format!("Codex {} is available", r.version), HOW, "Update now"), Some(Cmd::Update)),
+            State::Found(Offer::Source, None) => (say("A new Codex is available", HOW, "Update now"), Some(Cmd::Update)),
+            State::Installing(_) => (say("Updating Codex", "You can go on working", ""), None),
+            State::Installed => (say("The new Codex is ready", "It opens this project again after a restart", "Restart"), Some(Cmd::Restart)),
         })
     }
 
     fn note(&self) -> (String, Option<(&'static str, Option<Cmd>)>) {
         match self.words() {
-            Some((text, Some((name, does)))) => (text, Some((name, Some(does)))),
-            Some((text, None)) => (text, Some(("Update now", None))),
+            Some((n, None)) => (n.title, Some(("Update now", None))),
+            Some((n, does)) => {
+                let name = if n.bad { "Try again" } else if does == Some(Cmd::Restart) { "Restart" } else { "Update now" };
+                (if n.bad { n.text } else { n.title }, Some((name, does)))
+            }
             None if self.state == State::Looking => ("Checking…".into(), Some(("Check for updates", None))),
             None => (self.said.clone(), Some(("Check for updates", Some(Cmd::Updates)))),
         }
     }
+
 }
 
 #[cfg(test)]
@@ -359,16 +438,16 @@ mod tests {
 
     #[test]
     fn newer_code_is_a_new_version() {
-        let root = std::env::temp_dir().join(format!("grimoire updates {}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("codex updates {}", std::process::id()));
         let release = root.join("target").join("release");
         fs::create_dir_all(&release).unwrap();
-        let (exe, code, made) = (release.join("grimoire.exe"), root.join("main.rs"), release.join("icon"));
+        let (exe, code, made) = (release.join("codex.exe"), root.join("main.rs"), release.join("icon"));
         let ago = |p: &Path, seconds| {
             let t = SystemTime::now() - Duration::from_secs(seconds);
             fs::File::options().create(true).append(true).open(p).unwrap().set_modified(t).unwrap();
         };
         let name = |p: &Path| p.to_string_lossy().replace(' ', "\\ ");
-        fs::write(root.join("Cargo.toml"), "[package]\nname = \"grimoire\"\n").unwrap();
+        fs::write(root.join("Cargo.toml"), "[package]\nname = \"codex\"\n").unwrap();
         fs::write(exe.with_extension("d"), format!("{}: {} {}\n", name(&exe), name(&code), name(&made))).unwrap();
         ago(&root.join("Cargo.toml"), 900);
         ago(&code, 900);
@@ -377,7 +456,7 @@ mod tests {
         ago(&made, 400);
         let started = changed(&exe);
         assert_eq!(repository(&exe), Some(root.clone()));
-        assert_eq!(repository(&root.join("target").join("debug").join("grimoire.exe")), None);
+        assert_eq!(repository(&root.join("target").join("debug").join("codex.exe")), None);
         assert_eq!(compare(&root, &exe, started, SETTLED), Ok(Found::Nothing));
         // Just saved: only for someone who asks.
         ago(&code, 5);
@@ -393,26 +472,40 @@ mod tests {
     }
 
     #[test]
-    fn the_banner_follows_an_update() {
+    fn a_place_is_passed_on() {
+        // Screens to the left of the main one have places below zero.
+        for maximised in [false, true] {
+            let p = Place { sides: [-1900, -20, -500, 840], maximised };
+            assert_eq!(Place::read(&p.text()), Some(p));
+        }
+        for bad in ["", "1 2 3", "1 2 x 4", "5 5 5 5"] {
+            assert_eq!(Place::read(bad), None);
+        }
+    }
+
+    #[test]
+    fn the_notice_follows_an_update() {
         let mut u = Updates::default();
-        let button = |u: &Updates| u.banner().map(|b| b.1.map(|b| b.0));
+        let button = |u: &Updates| u.notice().map(|n| n.0.button);
         u.news(News::Looked(false, Err("offline".into())));
         assert_eq!((button(&u), u.note().0.as_str()), (None, ""));
         u.news(News::Looked(true, Err("offline".into())));
         assert_eq!((button(&u), u.note().0.as_str()), (None, "offline"));
         u.news(News::Looked(false, Ok(Found::New(Offer::Source))));
-        assert_eq!(button(&u), Some(Some("Update now")));
+        assert_eq!(button(&u), Some("Update now".to_owned()));
         // Closed, it stays away; the settings still have it.
         u.hidden = true;
         u.news(News::Looked(false, Ok(Found::New(Offer::Source))));
         assert_eq!((button(&u), u.note().1.unwrap().0), (None, "Update now"));
-        u.state = State::Installing(Offer::Source);
+        // Being installed is for the status bar, not the pop-up.
+        (u.state, u.hidden) = (State::Installing(Offer::Source), false);
+        assert!(button(&u).is_none() && u.busy().is_some());
         u.news(News::Looked(false, Ok(Found::Nothing)));
         assert_eq!(u.state, State::Installing(Offer::Source));
         u.news(News::Installed(Offer::Source, Err("no".into())));
         u.news(News::Looked(false, Ok(Found::New(Offer::Source))));
-        assert_eq!((button(&u), u.banner().unwrap().0.as_str()), (Some(Some("Try again")), "no"));
+        assert_eq!((button(&u), u.notice().unwrap().0.text.as_str()), (Some("Try again".to_owned()), "no"));
         u.news(News::Installed(Offer::Source, Ok(())));
-        assert_eq!(button(&u), Some(Some("Restart")));
+        assert_eq!((button(&u), u.busy()), (Some("Restart".to_owned()), None));
     }
 }

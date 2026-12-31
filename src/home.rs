@@ -6,6 +6,7 @@ use crate::{
     config, files,
     json::{Json, obj},
     look::{self, Icon},
+    options::Page,
     project, solution,
     theme::Theme,
     vcs::Vcs,
@@ -30,6 +31,21 @@ pub struct Project {
     /// Files that were open, and which one was in front.
     pub files: Vec<PathBuf>,
     pub front: usize,
+    /// For each of the files: line and column of the cursor, and the first
+    /// line that was seen.
+    pub places: Vec<[usize; 3]>,
+    pub tree: Tree,
+}
+
+/// How the solution panel looked.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Tree {
+    /// The rows that are open. None: nothing is known yet.
+    pub open: Option<Vec<PathBuf>>,
+    /// Shows the files as they are on disk.
+    pub plain: bool,
+    /// The first row that was seen.
+    pub top: usize,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -62,6 +78,29 @@ pub struct Home {
     found: Vec<PathBuf>,
     asked: bool,
     focus: bool,
+    adding: Option<Adding>,
+    filter: Filter,
+}
+
+/// Which projects the list shows, picked at the left.
+#[derive(Clone, Debug, Default, PartialEq)]
+enum Filter {
+    #[default]
+    All,
+    Pinned,
+    Group(String),
+    /// Unreal, .NET and so on, of any version.
+    Kind(String),
+}
+
+/// How high a line at the left is.
+const LINE: f32 = 26.0;
+
+/// The window that adds projects of this computer to the list.
+#[derive(Default)]
+struct Adding {
+    query: String,
+    selected: usize,
 }
 
 fn file() -> PathBuf {
@@ -92,6 +131,20 @@ fn ago(then: u64, now: u64) -> String {
     }
 }
 
+/// Whether a project is meant by what was typed.
+fn fits(query: &str, name: &str, path: &Path) -> bool {
+    query.is_empty() || files::fuzzy(query, name).is_some() || path.to_string_lossy().to_lowercase().contains(&query.to_lowercase())
+}
+
+/// "Unreal" for "Unreal 5.6". Nothing for a folder that is gone.
+fn family(kind: &str) -> &str {
+    match kind.rsplit_once(' ') {
+        _ if kind == "missing" => "",
+        Some((name, v)) if v.starts_with(|c: char| c.is_ascii_digit()) => name,
+        _ => kind,
+    }
+}
+
 impl Library {
     fn read(j: &Json) -> Self {
         let s = |j: &Json, k: &str| j.get(k).str().unwrap_or("").to_owned();
@@ -103,6 +156,12 @@ impl Library {
             opened: p.get("opened").num().unwrap_or(0) as u64,
             files: p.get("files").arr().iter().filter_map(|f| f.str()).map(PathBuf::from).collect(),
             front: p.get("front").num().unwrap_or(0),
+            places: p.get("places").arr().iter().map(|v| [0, 1, 2].map(|n| v.arr().get(n).and_then(Json::num).unwrap_or(0))).collect(),
+            tree: Tree {
+                open: Some(p.get("open")).filter(|o| !o.is_null()).map(|o| o.arr().iter().filter_map(|f| f.str()).map(PathBuf::from).collect()),
+                plain: p.get("plain").bool().unwrap_or(false),
+                top: p.get("top").num().unwrap_or(0),
+            },
         });
         let projects: Vec<_> = projects.filter(|p| !p.path.as_os_str().is_empty()).collect();
         let mut groups: Vec<String> = j.get("groups").arr().iter().filter_map(|g| g.str()).map(str::to_owned).collect();
@@ -125,6 +184,10 @@ impl Library {
                 ("opened", Json::Num(p.opened as f64)),
                 ("files", Json::Arr(p.files.iter().map(|f| text(f)).collect())),
                 ("front", p.front.into()),
+                ("places", Json::Arr(p.places.iter().map(|v| Json::Arr(v.iter().map(|n| (*n).into()).collect())).collect())),
+                ("open", p.tree.open.as_ref().map_or(Json::Null, |o| Json::Arr(o.iter().map(|f| text(f)).collect()))),
+                ("plain", p.tree.plain.into()),
+                ("top", p.tree.top.into()),
             ])
         });
         obj([("groups", Json::Arr(self.groups.iter().map(|g| g.as_str().into()).collect())), ("projects", Json::Arr(projects.collect()))])
@@ -249,16 +312,23 @@ impl App {
         self.at_home = true;
     }
 
-    /// Remembers which files are open, for the next time.
+    /// Remembers which files are open and where, and how the solution looks,
+    /// for the next time.
     pub fn keep_tabs(&mut self) {
         let Some(root) = self.root.clone() else { return };
         let files: Vec<PathBuf> = self.docs.iter().filter_map(|d| d.path.clone()).collect();
         let front = self.doc().and_then(|d| d.path.clone()).and_then(|p| files.iter().position(|f| *f == p)).unwrap_or(0);
-        let same = self.lib.projects.iter().any(|p| p.path == root && p.files == files && p.front == front);
+        let places: Vec<[usize; 3]> = self.docs.iter().filter(|d| d.path.is_some()).map(|d| d.place()).collect();
+        // Not what is gone by now. Groups and the like are never on disk.
+        let made_up = |p: &Path| p.components().any(|c| c.as_os_str().to_string_lossy().starts_with(':'));
+        let mut open: Vec<PathBuf> = self.open_dirs.iter().filter(|p| made_up(p) || p.exists()).cloned().collect();
+        open.sort();
+        let tree = Tree { open: Some(open), plain: self.plain_files, top: self.tree_top };
+        let same = self.lib.projects.iter().any(|p| p.path == root && p.files == files && p.front == front && p.places == places && p.tree == tree);
         if !same {
             self.library(|l| {
                 let p = l.get(&root);
-                (p.files, p.front) = (files, front);
+                (p.files, p.front, p.places, p.tree) = (files, front, places, tree);
             });
         }
     }
@@ -307,36 +377,150 @@ impl App {
                 ui.add_space(14.0);
                 ui.horizontal(|ui| {
                     ui.add_space(8.0);
-                    ui.label(RichText::new("Grimoire").size(self.cfg.interface_size + 8.0).strong().color(t.accent));
+                    ui.label(RichText::new("Codex").size(self.cfg.interface_size + 8.0).strong().color(t.accent));
                 });
                 ui.add_space(14.0);
-                look::line(ui, t, Some((look::HOME, t.accent)), "Projects", "", true);
-                if let Some(r) = self.root.clone() {
-                    ui.add_space(14.0);
-                    look::head(ui, t, "  Open now");
-                    if look::line(ui, t, Some((look::BACK, t.accent)), &folder(&r), "", false).clicked() {
-                        self.at_home = false;
-                    }
-                }
+                self.home_sidebar(ui, t);
             });
             ui.add_space(14.0);
             ui.vertical(|ui| self.project_list(ui, t));
         });
     }
 
+    fn kind_of(&self, p: &Project) -> &str {
+        self.home.about.get(&p.path).map_or("", |a| family(&a.0))
+    }
+
+    /// Whether the list shows a project, apart from what is searched for.
+    fn passes(&self, p: &Project) -> bool {
+        match &self.home.filter {
+            Filter::All => true,
+            Filter::Pinned => p.pinned,
+            Filter::Group(g) => p.group == *g,
+            Filter::Kind(k) => self.kind_of(p) == k,
+        }
+    }
+
+    fn home_sidebar(&mut self, ui: &mut Ui, t: &Theme) {
+        let mut kinds: Vec<(String, usize)> = vec![];
+        for k in self.lib.projects.iter().map(|p| self.kind_of(p)).filter(|k| !k.is_empty()) {
+            match kinds.iter_mut().find(|o| o.0 == k) {
+                Some(o) => o.1 += 1,
+                None => kinds.push((k.to_owned(), 1)),
+            }
+        }
+        kinds.sort();
+        // One kind alone would only say what the whole list does.
+        if kinds.len() < 2 {
+            kinds.clear();
+        }
+        // What was picked may be gone by now.
+        let there = match &self.home.filter {
+            Filter::Group(g) => self.lib.groups.contains(g),
+            Filter::Kind(k) => kinds.iter().any(|o| o.0 == *k),
+            _ => true,
+        };
+        if !there {
+            self.home.filter = Filter::All;
+        }
+
+        let gap = ui.spacing().item_spacing.y;
+        let below = 3.0 * (LINE + gap) + 16.0;
+        let high = (ui.available_height() - below).max(LINE);
+        ScrollArea::vertical().id_salt("home sidebar").max_height(high).min_scrolled_height(high).auto_shrink(false).show(ui, |ui| {
+            if let Some(r) = self.root.clone() {
+                look::head(ui, t, "  Open now");
+                if look::line(ui, t, Some((look::BACK, t.accent)), &folder(&r), "", false).clicked() {
+                    self.at_home = false;
+                }
+                ui.add_space(14.0);
+            }
+            let pinned = self.lib.projects.iter().filter(|p| p.pinned).count();
+            self.filter_line(ui, t, look::HOME, "All projects", self.lib.projects.len(), Filter::All);
+            self.filter_line(ui, t, look::PIN, "Pinned", pinned, Filter::Pinned);
+
+            ui.add_space(14.0);
+            ui.allocate_ui_with_layout(vec2(ui.available_width(), LINE), Layout::left_to_right(Align::Center), |ui| {
+                look::head(ui, t, "  Groups");
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if look::icon_button(ui, t, look::ADD, "New group", false, None).clicked() {
+                        self.naming = Some((Naming::NewGroup(None), String::new()));
+                    }
+                });
+            });
+            for g in self.lib.groups.clone() {
+                let n = self.lib.projects.iter().filter(|p| p.group == g).count();
+                self.filter_line(ui, t, look::FOLDER, &g, n, Filter::Group(g.clone()));
+            }
+
+            if !kinds.is_empty() {
+                ui.add_space(14.0);
+                look::head(ui, t, "  Kinds");
+                for (k, n) in &kinds {
+                    self.filter_line(ui, t, look::PACKAGE, k, *n, Filter::Kind(k.clone()));
+                }
+            }
+        });
+        ui.add_space(8.0);
+        if look::line(ui, t, Some((Icon::Glyph('\u{EA86}'), t.muted())), "Plugins", "", false).clicked() {
+            self.open_options(Page::Plugins);
+        }
+        let settings = self.tip("Settings", "Settings");
+        if look::line(ui, t, Some((look::SETTINGS, t.muted())), "Settings", "", false).on_hover_text(settings).clicked() {
+            self.run(Cmd::Settings);
+        }
+        let news = self.updates.ready();
+        let color = if news.is_some() { t.accent } else { t.muted() };
+        if look::line(ui, t, Some((look::RERUN, color)), concat!("Version ", env!("CARGO_PKG_VERSION")), news.unwrap_or(""), false).on_hover_text("Updates").clicked() {
+            self.open_options(Page::Updates);
+        }
+    }
+
+    /// A line that picks what the list shows. Projects can be dropped on
+    /// "Pinned" and on groups.
+    fn filter_line(&mut self, ui: &mut Ui, t: &Theme, icon: Icon, text: &str, n: usize, to: Filter) {
+        let on = self.home.filter == to;
+        let resp = look::line(ui, t, Some((icon, if on { t.accent } else { t.muted() })), text, &n.to_string(), on);
+        if matches!(to, Filter::Pinned | Filter::Group(_)) {
+            if resp.dnd_hover_payload::<PathBuf>().is_some() {
+                ui.painter().rect_stroke(resp.rect, t.small_radius(), Stroke::new(1.0, t.accent), egui::StrokeKind::Inside);
+            }
+            if let Some(p) = resp.dnd_release_payload::<PathBuf>() {
+                self.library(|l| match &to {
+                    Filter::Group(g) => l.get(&p).group = g.clone(),
+                    _ => l.get(&p).pinned = true,
+                });
+            }
+        }
+        if let Filter::Group(g) = &to {
+            resp.context_menu(|ui| self.group_menu(ui, g));
+        }
+        if resp.clicked() {
+            (self.home.filter, self.home.selected) = (to, 0);
+        }
+    }
+
+    fn group_menu(&mut self, ui: &mut Ui, g: &str) {
+        if ui.button("Rename group…").clicked() {
+            self.naming = Some((Naming::Group(g.into()), g.into()));
+            ui.close();
+        }
+        if ui.button("Dissolve group").on_hover_text("Its projects stay in the list").clicked() {
+            self.library(|l| l.rename_group(g, ""));
+            ui.close();
+        }
+    }
+
     fn project_list(&mut self, ui: &mut Ui, t: &Theme) {
         ui.add_space(12.0);
         ui.horizontal(|ui| {
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.allocate_ui_with_layout(vec2(ui.available_width(), 28.0), Layout::right_to_left(Align::Center), |ui| {
                 ui.add_space(8.0);
-                if look::icon_button(ui, t, look::SETTINGS, &self.tip("Settings", "Settings"), false, None).clicked() {
-                    self.run(Cmd::Settings);
-                }
                 if ui.add(egui::Button::new(RichText::new("Open folder…").color(t.bg)).fill(t.accent)).clicked() {
                     self.run(Cmd::Browse);
                 }
-                if ui.button("New group…").clicked() {
-                    self.naming = Some((Naming::NewGroup(None), String::new()));
+                if ui.button("Add…").on_hover_text("Add projects found on this computer").clicked() {
+                    self.home.adding = Some(Adding::default());
                 }
                 let r = ui.add(TextEdit::singleline(&mut self.home.query).hint_text("Search projects").desired_width(f32::INFINITY).margin(Margin::symmetric(10, 5)));
                 if r.changed() {
@@ -349,22 +533,31 @@ impl App {
         });
         ui.add_space(8.0);
 
-        // Sections: pinned, the user's groups, the rest, and suggestions.
+        // Sections: pinned, the user's groups and the rest. Or what was picked.
         let q = self.home.query.trim().to_owned();
-        let fits = |p: &Project| q.is_empty() || files::fuzzy(&q, &title(p)).is_some() || p.path.to_string_lossy().to_lowercase().contains(&q.to_lowercase());
-        let mut all: Vec<&Project> = self.lib.projects.iter().filter(|p| fits(p)).collect();
+        let mut all: Vec<&Project> = self.lib.projects.iter().filter(|p| self.passes(p) && fits(&q, &title(p), &p.path)).collect();
         all.sort_by_key(|p| (std::cmp::Reverse(p.opened), title(p).to_lowercase()));
         let pick = |f: &dyn Fn(&Project) -> bool| all.iter().filter(|p| f(p)).map(|p| (*p).clone()).collect::<Vec<_>>();
         let mut sections: Vec<(String, Option<String>, Vec<Project>)> = vec![("Pinned".into(), None, pick(&|p| p.pinned))];
         sections.extend(self.lib.groups.iter().map(|g| (g.clone(), Some(g.clone()), pick(&|p| !p.pinned && p.group == *g))));
         sections.push((if self.lib.groups.is_empty() { "Projects" } else { "Other projects" }.into(), Some(String::new()), pick(&|p| !p.pinned && p.group.is_empty())));
-        let suggested: Vec<Project> = self.home.found.iter().map(|p| Project { path: p.clone(), ..Project::default() }).filter(|p| fits(p)).collect();
-        sections.push(("Found on this computer".into(), None, suggested));
-        let last = sections.len() - 1;
         sections.retain(|(n, g, v)| !v.is_empty() || (q.is_empty() && g.as_ref().is_some_and(|g| !g.is_empty()) && n != "Pinned"));
+        let picked = match &self.home.filter {
+            Filter::All => None,
+            Filter::Pinned => Some(("Pinned", "Nothing is pinned yet. The star of a project pins it.")),
+            Filter::Group(g) => Some((g.as_str(), "Empty. Drag projects onto this group at the left.")),
+            Filter::Kind(k) => Some((k.as_str(), "")),
+        };
+        let mut empty = "Empty. Drag projects here.";
+        if let Some((name, why)) = picked {
+            empty = why;
+            sections = vec![(name.to_owned(), None, pick(&|_| true))];
+            sections.retain(|s| q.is_empty() || !s.2.is_empty());
+        }
+        let picked = picked.is_some();
         let shown: Vec<PathBuf> = sections.iter().filter(|s| !q.is_empty() || !self.home.closed.contains(&s.0)).flat_map(|s| s.2.iter().map(|p| p.path.clone())).collect();
 
-        let free = self.naming.is_none() && self.ask.is_none() && !self.palette_open();
+        let free = self.home.adding.is_none() && self.naming.is_none() && self.ask.is_none() && !self.palette_open();
         let (up, down, enter) = if free { ui.input_mut(|i| (i.consume_key(Modifiers::NONE, Key::ArrowUp), i.consume_key(Modifiers::NONE, Key::ArrowDown), i.consume_key(Modifiers::NONE, Key::Enter))) } else { Default::default() };
         let sel = &mut self.home.selected;
         *sel = (*sel + down as usize).saturating_sub(up as usize).min(shown.len().saturating_sub(1));
@@ -373,15 +566,22 @@ impl App {
         if enter && let Some(p) = shown.get(sel).cloned() {
             act = Some(Box::new(move |a| a.open_project(&p)));
         }
-        if shown.is_empty() && q.is_empty() {
+        if all.is_empty() && !(picked && q.is_empty()) {
+            let elsewhere = self.lib.projects.iter().filter(|p| picked && fits(&q, &title(p), &p.path)).count();
+            let n = self.home.found.iter().filter(|p| fits(&q, &folder(p), p)).count();
             ui.add_space(20.0);
-            ui.label(RichText::new("No projects yet. Open a folder with a solution, an Unreal project or any code.").color(t.muted()));
+            ui.label(RichText::new(if q.is_empty() { "No projects yet. Open a folder with a solution, an Unreal project or any code." } else if picked { "Nothing here matches." } else { "None of your projects match." }).color(t.muted()));
+            if elsewhere > 0 && ui.button(format!("Show {elsewhere} in all projects")).clicked() {
+                (self.home.filter, self.home.selected) = (Filter::All, 0);
+            }
+            if n > 0 && ui.button(format!("Show {n} found on this computer…")).clicked() {
+                self.home.adding = Some(Adding { query: q.clone(), selected: 0 });
+            }
         }
         let time = now();
         let mut row = 0;
         ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-            for (n, (name, group, list)) in sections.iter().enumerate() {
-                let suggestion = n == sections.len() - 1 && name == "Found on this computer" && last > 0;
+            for (name, group, list) in &sections {
                 let closed = q.is_empty() && self.home.closed.contains(name);
                 ui.add_space(6.0);
                 let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width() - 8.0, 26.0), Sense::click());
@@ -396,18 +596,6 @@ impl App {
                 if resp.clicked() && !self.home.closed.remove(name) {
                     self.home.closed.insert(name.clone());
                 }
-                if suggestion && !list.is_empty() {
-                    let b = Rect::from_min_max(pos2(r.max.x - 92.0, r.min.y), r.max);
-                    if ui.put(b, egui::Button::new(RichText::new("Add all").color(t.muted())).fill(egui::Color32::TRANSPARENT)).clicked() {
-                        let v: Vec<PathBuf> = list.iter().map(|p| p.path.clone()).collect();
-                        act = Some(Box::new(move |a| {
-                            a.library(|l| v.iter().for_each(|p| {
-                                l.get(p);
-                            }));
-                            a.home.asked = false;
-                        }));
-                    }
-                }
                 let drop_here = |p: Option<std::sync::Arc<PathBuf>>, act: &mut Option<Box<dyn FnOnce(&mut App)>>| {
                     if let (Some(p), Some(g)) = (p, group.clone()) {
                         *act = Some(Box::new(move |a| {
@@ -419,18 +607,8 @@ impl App {
                     }
                 };
                 drop_here(resp.dnd_release_payload(), &mut act);
-                if let Some(g) = group.clone().filter(|g| !g.is_empty()) {
-                    resp.context_menu(|ui| {
-                        if ui.button("Rename group…").clicked() {
-                            self.naming = Some((Naming::Group(g.clone()), g.clone()));
-                            ui.close();
-                        }
-                        if ui.button("Dissolve group").on_hover_text("Its projects stay in the list").clicked() {
-                            let g = g.clone();
-                            act = Some(Box::new(move |a| a.library(|l| l.rename_group(&g, ""))));
-                            ui.close();
-                        }
-                    });
+                if let Some(g) = group.as_ref().filter(|g| !g.is_empty()) {
+                    resp.context_menu(|ui| self.group_menu(ui, g));
                 }
                 if closed {
                     continue;
@@ -438,7 +616,7 @@ impl App {
                 if list.is_empty() {
                     ui.horizontal(|ui| {
                         ui.add_space(26.0);
-                        ui.label(RichText::new("Empty. Drag projects here.").color(t.muted()));
+                        ui.label(RichText::new(empty).color(t.muted()));
                     });
                 }
                 for p in list {
@@ -456,21 +634,7 @@ impl App {
                     if on || hot || above {
                         ui.painter().rect_filled(r, t.small_radius(), if above || (on && !q.is_empty()) { t.picked() } else { t.hover() });
                     }
-                    let (kind, branch) = self.home.about.get(&p.path).cloned().unwrap_or_default();
-                    let gone = kind == "missing";
-                    look::tile(ui.painter(), Rect::from_center_size(r.left_center() + vec2(30.0, 0.0), vec2(32.0, 32.0)), &title(p), t);
-                    let clip = ui.painter_at(Rect::from_min_max(r.min, pos2(r.max.x - 330.0, r.max.y)));
-                    let small = FontId::monospace(self.cfg.interface_size - 2.0);
-                    let nr = clip.text(pos2(r.min.x + 58.0, r.center().y - 10.0), Align2::LEFT_CENTER, title(p), body.clone(), if gone { t.muted() } else { t.fg });
-                    if !branch.is_empty() {
-                        look::icon(&clip, nr.right_center() + vec2(18.0, 0.0), 11.0, t.muted(), Icon::Branch);
-                        clip.text(nr.right_center() + vec2(27.0, 0.0), Align2::LEFT_CENTER, branch, small.clone(), t.muted());
-                    }
-                    clip.text(pos2(r.min.x + 58.0, r.center().y + 10.0), Align2::LEFT_CENTER, p.path.display(), small.clone(), t.faint());
-                    let q = ui.painter();
-                    let high = if p.opened == 0 { 0.0 } else { 10.0 };
-                    q.text(pos2(r.max.x - 76.0, r.center().y - high), Align2::RIGHT_CENTER, &kind, small.clone(), if gone { t.red() } else { t.fg });
-                    q.text(pos2(r.max.x - 76.0, r.center().y + 10.0), Align2::RIGHT_CENTER, ago(p.opened, time), small, t.faint());
+                    self.project_face(ui, t, r, p, 76.0, time);
                     // The buttons at the right.
                     let spot = |n: f32| Rect::from_center_size(pos2(r.max.x - 18.0 - n * 28.0, r.center().y), vec2(26.0, 26.0));
                     let button = |ui: &mut Ui, n: f32, i: Icon, tip: &str, color| {
@@ -482,18 +646,8 @@ impl App {
                         b.on_hover_text(tip)
                     };
                     let path = p.path.clone();
-                    let more = (hot && !suggestion).then(|| button(ui, 0.0, look::MORE, "More", t.muted()));
-                    if suggestion {
-                        if button(ui, 0.0, look::ADD, "Add to the list", t.muted()).clicked() {
-                            act = Some(Box::new(move |a| {
-                                a.library(|l| {
-                                    l.get(&path);
-                                });
-                                a.home.asked = false;
-                            }));
-                            continue;
-                        }
-                    } else if (hot || p.pinned) && button(ui, 1.0, if p.pinned { look::PINNED } else { look::PIN }, if p.pinned { "Unpin" } else { "Pin to the top" }, if p.pinned { t.accent } else { t.muted() }).clicked() {
+                    let more = hot.then(|| button(ui, 0.0, look::MORE, "More", t.muted()));
+                    if (hot || p.pinned) && button(ui, 1.0, if p.pinned { look::PINNED } else { look::PIN }, if p.pinned { "Unpin" } else { "Pin to the top" }, if p.pinned { t.accent } else { t.muted() }).clicked() {
                         act = Some(Box::new(move |a| {
                             a.library(|l| {
                                 let e = l.get(&path);
@@ -509,17 +663,15 @@ impl App {
                         egui::Popup::menu(&resp).id(resp.id.with("more")).show(&mut menu);
                     }
                     resp.context_menu(&mut menu);
-                    if !suggestion {
-                        resp.dnd_set_drag_payload(p.path.clone());
-                        if resp.dragged()
-                            && let Some(at) = ui.ctx().pointer_interact_pos()
-                        {
-                            let top = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Tooltip, resp.id));
-                            let g = top.layout_no_wrap(title(p), body.clone(), t.fg);
-                            let b = Rect::from_min_size(at + vec2(12.0, 8.0), g.size() + vec2(16.0, 10.0));
-                            top.rect(b, t.small_radius(), t.popup(), Stroke::new(1.0, t.accent), egui::StrokeKind::Inside);
-                            top.galley(b.min + vec2(8.0, 5.0), g, t.fg);
-                        }
+                    resp.dnd_set_drag_payload(p.path.clone());
+                    if resp.dragged()
+                        && let Some(at) = ui.ctx().pointer_interact_pos()
+                    {
+                        let top = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Tooltip, resp.id));
+                        let g = top.layout_no_wrap(title(p), body.clone(), t.fg);
+                        let b = Rect::from_min_size(at + vec2(12.0, 8.0), g.size() + vec2(16.0, 10.0));
+                        top.rect(b, t.small_radius(), t.popup(), Stroke::new(1.0, t.accent), egui::StrokeKind::Inside);
+                        top.galley(b.min + vec2(8.0, 5.0), g, t.fg);
                     }
                     drop_here(resp.dnd_release_payload(), &mut act);
                     if resp.clicked() {
@@ -535,9 +687,105 @@ impl App {
         }
     }
 
+    /// The picture, name and kind of a project. Buttons have `right` points.
+    fn project_face(&self, ui: &Ui, t: &Theme, r: Rect, p: &Project, right: f32, time: u64) {
+        let (kind, branch) = self.home.about.get(&p.path).cloned().unwrap_or_default();
+        let gone = kind == "missing";
+        look::tile(ui.painter(), Rect::from_center_size(r.left_center() + vec2(30.0, 0.0), vec2(32.0, 32.0)), &title(p), t);
+        let clip = ui.painter_at(Rect::from_min_max(r.min, pos2(r.max.x - right - 124.0 - if p.opened == 0 { 0.0 } else { 130.0 }, r.max.y)));
+        let body = egui::TextStyle::Body.resolve(ui.style());
+        let small = FontId::monospace(self.cfg.interface_size - 2.0);
+        let nr = clip.text(pos2(r.min.x + 58.0, r.center().y - 10.0), Align2::LEFT_CENTER, title(p), body, if gone { t.muted() } else { t.fg });
+        if !branch.is_empty() {
+            look::icon(&clip, nr.right_center() + vec2(18.0, 0.0), 11.0, t.muted(), Icon::Branch);
+            clip.text(nr.right_center() + vec2(27.0, 0.0), Align2::LEFT_CENTER, branch, small.clone(), t.muted());
+        }
+        clip.text(pos2(r.min.x + 58.0, r.center().y + 10.0), Align2::LEFT_CENTER, p.path.display(), small.clone(), t.faint());
+        let q = ui.painter();
+        let high = if p.opened == 0 { 0.0 } else { 10.0 };
+        q.text(pos2(r.max.x - right, r.center().y - high), Align2::RIGHT_CENTER, &kind, small.clone(), if gone { t.red() } else { t.fg });
+        q.text(pos2(r.max.x - right, r.center().y + 10.0), Align2::RIGHT_CENTER, ago(p.opened, time), small, t.faint());
+    }
+
+    pub fn adding(&self) -> bool {
+        self.home.adding.is_some()
+    }
+
+    /// Projects found on this computer, to put in the list. Stays open, as
+    /// one often adds more than one.
+    pub fn adding_ui(&mut self, ctx: &egui::Context, t: &Theme) {
+        let Some(mut a) = self.home.adding.take().filter(|_| self.at_home) else { return };
+        let (up, down, enter, esc) = ctx.input_mut(|i| {
+            let mut k = |key| i.consume_key(Modifiers::NONE, key);
+            (k(Key::ArrowUp), k(Key::ArrowDown), k(Key::Enter), k(Key::Escape))
+        });
+        let mut add: Vec<PathBuf> = vec![];
+        let mut done = esc;
+        let r = egui::Modal::new(egui::Id::unique("adding")).frame(t.popup_frame(Stroke::new(t.shared.border, t.accent), t.radius(), 14)).show(ctx, |ui| {
+            let room = ctx.content_rect().size();
+            ui.set_width((room.x - 60.0).min(680.0));
+            ui.label(RichText::new("Add projects found on this computer").color(t.accent));
+            ui.add_space(4.0);
+            let edit = ui.add(TextEdit::singleline(&mut a.query).hint_text("Search").desired_width(f32::INFINITY).margin(Margin::symmetric(10, 5)));
+            edit.request_focus();
+            if edit.changed() {
+                a.selected = 0;
+            }
+            ui.add_space(4.0);
+            let q = a.query.trim();
+            let mut list: Vec<Project> = self.home.found.iter().filter(|p| fits(q, &folder(p), p)).map(|p| Project { path: p.clone(), ..Project::default() }).collect();
+            if !q.is_empty() {
+                // Enter takes the first, so that is the one most alike.
+                list.sort_by_key(|p| std::cmp::Reverse(files::fuzzy(q, &title(p))));
+            }
+            a.selected = (a.selected + down as usize).saturating_sub(up as usize).min(list.len().saturating_sub(1));
+            if enter {
+                add.extend(list.get(a.selected).map(|p| p.path.clone()));
+            }
+            let high = (room.y - 220.0).clamp(100.0, 420.0);
+            // As high as before, so that nothing jumps while typing.
+            ScrollArea::vertical().max_height(high).min_scrolled_height(high).auto_shrink(false).show(ui, |ui| {
+                if list.is_empty() {
+                    ui.label(RichText::new(if self.home.found.is_empty() { "Nothing else was found. Open a folder to add it." } else { "Nothing matches." }).color(t.muted()));
+                }
+                ui.spacing_mut().item_spacing.y = 2.0;
+                for (n, p) in list.iter().enumerate() {
+                    let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width() - 8.0, 46.0), Sense::click());
+                    if n == a.selected && (up || down) {
+                        resp.scroll_to_me(None);
+                    }
+                    if n == a.selected || resp.hovered() {
+                        ui.painter().rect_filled(r, t.small_radius(), if n == a.selected { t.picked() } else { t.hover() });
+                    }
+                    self.project_face(ui, t, r, p, 44.0, 0);
+                    look::icon(ui.painter(), pos2(r.max.x - 18.0, r.center().y), 14.0, if resp.hovered() { t.accent } else { t.muted() }, look::ADD);
+                    if resp.on_hover_text("Add to the list").clicked() {
+                        add.push(p.path.clone());
+                    }
+                }
+            });
+            ui.add_space(6.0);
+            ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+                done |= ui.button("Done").clicked();
+                if ui.add_enabled(!list.is_empty(), egui::Button::new(if q.is_empty() { "Add all".into() } else { format!("Add these {}", list.len()) })).clicked() {
+                    add = list.iter().map(|p| p.path.clone()).collect();
+                }
+            });
+        });
+        if !add.is_empty() {
+            self.library(|l| add.iter().for_each(|p| {
+                l.get(p);
+            }));
+            self.home.found.retain(|p| !add.contains(p));
+            self.home.asked = false;
+        }
+        if !done && !r.backdrop_response.clicked() {
+            self.home.adding = Some(a);
+        }
+    }
+
     fn project_menu(&mut self, ui: &mut Ui, t: &Theme, p: &Project, act: &mut Option<Box<dyn FnOnce(&mut App)>>) {
         let path = p.path.clone();
-        let listed = self.lib.projects.iter().any(|o| o.path == path);
         let mut put = |f: Box<dyn FnOnce(&mut App)>| *act = Some(f);
         if ui.button("Open").clicked() {
             put(Box::new(move |a| a.open_project(&path)));
@@ -550,9 +798,6 @@ impl App {
         if ui.button("Show in file manager").clicked() {
             put(Box::new(move |a| a.show_in_folder(&path)));
             return ui.close();
-        }
-        if !listed {
-            return;
         }
         ui.separator();
         ui.menu_button("Move to group", |ui| {
@@ -626,7 +871,12 @@ impl App {
                     (e.group, e.pinned) = (name, false);
                 }
             }),
-            Naming::Group(old) => self.library(|l| l.rename_group(&old, &name)),
+            Naming::Group(old) => {
+                self.library(|l| l.rename_group(&old, &name));
+                if self.home.filter == Filter::Group(old) {
+                    self.home.filter = Filter::Group(name);
+                }
+            }
             Naming::Project(p) => self.library(|l| l.get(&p).name = if name == folder(&p) { String::new() } else { name }),
             Naming::Plugin => {
                 let bad = name.contains(['/', '\\', ':', '*', '?', '"', '<', '>', '|']) || name.starts_with('.');
@@ -658,7 +908,11 @@ mod tests {
 
     #[test]
     fn the_list_round_trips() {
-        let p = Project { path: "C:\\a é".into(), name: "A".into(), group: "Games".into(), pinned: true, opened: 1_800_000_000, files: vec!["C:\\a é\\x.cs".into()], front: 0 };
+        let p = Project { path: "C:\\a é".into(), name: "A".into(), group: "Games".into(), pinned: true, opened: 1_800_000_000, files: vec!["C:\\a é\\x.cs".into()], front: 0, places: vec![[7, 3, 2]], tree: Tree { open: Some(vec!["C:\\a é\\:Items".into()]), plain: true, top: 4 } };
+        // Everything closed is not the same as nothing known.
+        let closed = Project { path: "C:\\b".into(), tree: Tree { open: Some(vec![]), ..Tree::default() }, ..Project::default() };
+        let both = Library { projects: vec![closed, Project { path: "C:\\c".into(), ..Project::default() }], groups: vec![] };
+        assert_eq!(Library::read(&Json::parse(&both.json().pretty()).unwrap()), both);
         let mut l = Library { projects: vec![p], groups: vec!["Web".into(), "Games".into()] };
         assert_eq!(Library::read(&Json::parse(&l.json().pretty()).unwrap()), l);
         assert_eq!(Library::read(&Json::Null), Library::default());
@@ -679,6 +933,11 @@ mod tests {
         assert_eq!(v.len(), if cfg!(windows) { 2 } else { 1 });
         let x = x.replace(r#"<entry key="E:/G/J/J.uproject"/>"#, r#"<entry key="$USER_HOME$/b/b.sln"><value><option name="activationTimestamp" value="9"/></value></entry>"#);
         assert_eq!(known(&x, home)[0], PathBuf::from(format!("{home}/b")));
+    }
+
+    #[test]
+    fn versions_are_of_one_kind() {
+        assert_eq!(["Unreal 5.6", "Unreal 5.3", ".NET", "Rust", "Folder", "missing", ""].map(family), ["Unreal", "Unreal", ".NET", "Rust", "Folder", "", ""]);
     }
 
     #[test]

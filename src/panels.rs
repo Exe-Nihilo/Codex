@@ -10,7 +10,7 @@ use crate::{
     syntax::Lang,
     sys::Pty,
     theme::{self, Theme},
-    vcs::{Change, Status, Vcs},
+    vcs::{self, Change, Status, Vcs},
     vt::{Color, Screen},
 };
 use eframe::egui::{self, Align2, Color32, EventFilter, FontId, Key, Rect, RichText, ScrollArea, Sense, TextEdit, Ui, pos2, text::LayoutJob, text::TextFormat, vec2};
@@ -54,6 +54,8 @@ pub struct Term {
     input: Sender<Vec<u8>>,
     pub screen: Screen,
     scroll: usize,
+    /// What the wheel moved that isn't a whole line yet.
+    part: f32,
 }
 
 impl Default for Data {
@@ -68,8 +70,54 @@ impl App {
     pub fn refresh_changes(&self) {
         if let (Some(v), Some(root)) = (self.changes.vcs, self.root.clone()) {
             let s = self.session;
-            self.background(move || Msg::Status(s, v.status(&root)));
+            self.background(move || Msg::Status(s, v, v.status(&root)));
         }
+    }
+
+    /// Looks again which source control this project uses.
+    pub fn find_source(&mut self) {
+        let Some(root) = &self.root else { return };
+        let vcs = Vcs::detect(root);
+        if vcs != self.changes.vcs {
+            self.changes = Changes { vcs, message: std::mem::take(&mut self.changes.message), ..Changes::default() };
+        }
+        self.refresh_changes();
+    }
+
+    /// The choice of source control for this project. True when one was made.
+    pub fn sources(&mut self, ui: &mut Ui, t: &Theme) -> bool {
+        let Some(root) = self.root.clone() else { return false };
+        let mut pick = None;
+        crate::look::head(ui, t, "Source control of this project");
+        for (p, s) in vcs::sources() {
+            let here = s.holds(&root);
+            let r = ui.add_enabled_ui(here, |ui| crate::look::line(ui, t, None, &p.name, if here { "" } else { "no repository here" }, self.changes.vcs == Some(s.kind)));
+            if r.inner.clicked() {
+                pick = Some(p.id.clone());
+            }
+        }
+        if crate::look::line(ui, t, None, "None", "", self.changes.vcs.is_none()).clicked() {
+            pick = Some(String::new());
+        }
+        let Some(id) = pick else { return false };
+        if self.changes.busy.is_some() {
+            self.say("Wait until source control is done");
+        } else if let Err(e) = vcs::choose(&root, &id) {
+            self.error(format!("Can't save the source control of this project: {e}"));
+        } else {
+            self.find_source();
+        }
+        true
+    }
+
+    fn source_button(&mut self, ui: &mut Ui, t: &Theme) {
+        let name = self.changes.vcs.map_or("None", |v| v.name());
+        let d = crate::look::drop(ui, t, None, name);
+        egui::Popup::menu(&d).width(300.0).show(|ui| {
+            if self.sources(ui, t) {
+                ui.close();
+            }
+        });
     }
 
     fn vcs_job(&mut self, what: &'static str, f: impl FnOnce(Vcs, &std::path::Path) -> Result<String, String> + Send + 'static) {
@@ -120,7 +168,11 @@ impl App {
 
     pub fn changes_panel(&mut self, ui: &mut Ui, t: &Theme) {
         let Some(vcs) = self.changes.vcs else {
-            ui.label(RichText::new("No git or Diversion repository here").color(t.muted()));
+            if self.root.is_some() {
+                self.source_button(ui, t);
+            }
+            let why = if vcs::sources().is_empty() { "Switch on Git or Diversion in Settings > Plugins" } else { "No source control here" };
+            ui.label(RichText::new(why).color(t.muted()));
             return;
         };
         ui.horizontal(|ui| {
@@ -128,7 +180,7 @@ impl App {
             if flat(ui, RichText::new(b.to_owned()).color(t.accent3)).on_hover_text("Switch branch").clicked() {
                 self.pick_branch();
             }
-            ui.label(RichText::new(vcs.name()).color(t.muted()));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| self.source_button(ui, t));
         });
         let picked: Vec<Change> = self.changes.status.changes.iter().filter(|c| !self.changes.skipped.contains(&c.path)).cloned().collect();
         ui.add(TextEdit::multiline(&mut self.changes.message).hint_text("commit message").desired_rows(3).desired_width(f32::INFINITY));
@@ -152,7 +204,10 @@ impl App {
         let n = self.changes.status.changes.len();
         ui.horizontal(|ui| {
             let mut all = self.changes.skipped.is_empty();
-            if crate::theme::plain(ui).checkbox(&mut all, format!("{n} changed files")).changed() {
+            // A large repository can take a minute the first time.
+            if self.changes.status.branch.is_empty() && n == 0 {
+                ui.label(RichText::new("Looking for changes…").color(t.muted()));
+            } else if crate::theme::plain(ui).checkbox(&mut all, format!("{n} changed files")).changed() {
                 self.changes.skipped = if all { HashSet::new() } else { self.changes.status.changes.iter().map(|c| c.path.clone()).collect() };
             }
             if let Some(b) = self.changes.busy {
@@ -212,7 +267,7 @@ impl App {
     // ---- builds ----
 
     pub fn tasks(&self) -> Vec<Task> {
-        self.root.as_ref().map_or(vec![], |r| self.project.tasks(r, &self.cfg.unreal_configuration))
+        self.root.as_ref().map_or(vec![], |r| self.project.tasks(r))
     }
 
     pub fn start(&mut self, task: Task) {
@@ -349,34 +404,39 @@ impl App {
         }
     }
 
-    pub fn job_tabs(&mut self, ui: &mut Ui, t: &Theme) {
-        ui.add_space(10.0);
-        let mut close = None;
+    /// On a line from one side of the panel to the other, `wide`.
+    pub fn job_tabs(&mut self, ui: &mut Ui, t: &Theme, wide: egui::Rangef) {
+        let (mut close, mut front, mut bottom) = (None, None, None);
+        ui.spacing_mut().item_spacing.x = 2.0;
+        ui.add_space(8.0);
         for j in &self.jobs {
             let color = match j.result {
                 None => t.green(),
                 Some((true, _)) => t.muted(),
                 Some(_) => t.red(),
             };
-            let on = j.id == self.job;
-            let g = ui.painter().layout_no_wrap(j.name.clone(), egui::TextStyle::Body.resolve(ui.style()), if on { t.fg } else { t.muted() });
-            let (r, resp) = ui.allocate_exact_size(vec2(g.size().x + if j.pid.is_some() { 32.0 } else { 48.0 }, 24.0), Sense::click());
-            if on || resp.hovered() {
-                ui.painter().rect_filled(r, t.small_radius(), if on { t.picked() } else { t.hover() });
+            let end = if j.pid.is_some() { look::End::Nothing } else { look::End::Close };
+            let lead = |p: &egui::Painter, at| {
+                p.circle_filled(at, 3.5, color);
+            };
+            let tab = look::Tab { id: egui::Id::unique(("job", j.id)), text: &j.name, on: j.id == self.job, end, lead: Some(&lead) };
+            let (_, r) = ui.allocate_space(vec2(tab.width(ui, self.cfg.tab_most), look::TAB_HEIGHT));
+            let (resp, shut) = tab.show(ui, t, r);
+            bottom = Some(r.max.y);
+            if tab.on {
+                front = Some(r);
             }
-            ui.painter().circle_filled(r.left_center() + vec2(12.0, 0.0), 3.5, color);
-            ui.painter().galley(pos2(r.min.x + 22.0, r.center().y - g.size().y / 2.0), g, t.fg);
-            if j.pid.is_none() {
-                let x = Rect::from_center_size(r.right_center() - vec2(12.0, 0.0), vec2(18.0, 18.0));
-                let b = ui.interact(x, resp.id.with("x"), Sense::click());
-                look::icon(ui.painter(), x.center(), 8.0, if b.hovered() { t.fg } else { t.muted() }, look::CLOSE);
-                if b.clicked() || resp.middle_clicked() {
-                    close = Some(j.id);
-                }
+            let resp = resp.on_hover_text(&j.name);
+            if shut {
+                close = Some(j.id);
             }
             if resp.clicked() {
                 self.job = j.id;
             }
+        }
+        if let Some(y) = bottom {
+            // The line is wider than the room for the tabs.
+            t.tab_line(&ui.painter().with_clip_rect(egui::Rect::everything_above(y + 1.0)), wide, y, front);
         }
         if let Some(id) = close {
             self.jobs.retain(|j| j.id != id);
@@ -486,7 +546,7 @@ impl App {
                         }
                     }
                 });
-                self.term = Some(Term { id, pty, input, screen: Screen::new(100, 20), scroll: 0 });
+                self.term = Some(Term { id, pty, input, screen: Screen::new(100, 20), scroll: 0, part: 0.0 });
                 self.focus_term = true;
             }
             Err(e) => self.error(format!("Can't start the terminal: {e}")),
@@ -537,10 +597,15 @@ impl App {
         }
         if resp.hovered() {
             let d = ui.input(|i| i.smooth_scroll_delta().y);
-            if d != 0.0 {
-                let lines = (d.abs() / h).ceil() as usize;
-                term.scroll = if d > 0.0 { term.scroll + lines } else { term.scroll.saturating_sub(lines) }.min(term.screen.history.len());
+            term.part += d / h;
+            if !term.screen.history.is_empty() {
+                // Taken, so that the middle button knows it can scroll here.
+                ui.input_mut(|i| i.smooth_scroll_delta.y = 0.0);
             }
+            // A bit less than a whole one counts, as parts of a line don't add up exactly.
+            let lines = (term.part + 0.01 * term.part.signum()).trunc();
+            term.part -= lines;
+            term.scroll = term.scroll.saturating_add_signed(lines as isize);
         }
         term.scroll = term.scroll.min(term.screen.history.len());
         let s = &term.screen;
@@ -739,7 +804,7 @@ impl App {
 
     pub fn data_panel(&mut self, ui: &mut Ui, t: &Theme) {
         if self.data.connections.is_empty() {
-            ui.label(RichText::new("No databases found.\n\nGrimoire looks for ConnectionStrings in appsettings files. You can also add one yourself: a SQLite file or a connection string.").color(t.muted()));
+            ui.label(RichText::new("No databases found.\n\nCodex looks for ConnectionStrings in appsettings files. You can also add one yourself: a SQLite file or a connection string.").color(t.muted()));
             ui.horizontal(|ui| {
                 if ui.button("Add a database…").clicked() {
                     self.open_options(crate::options::Page::Data);

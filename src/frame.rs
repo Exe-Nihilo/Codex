@@ -6,13 +6,13 @@ use crate::{
     files,
     home::Naming,
     look::{self, Icon, drop, icon_button},
-    project::{Task, command},
+    project::command,
     run::{self, Config, Runs},
     solution::{self, Row, What},
     theme::Theme,
     vcs::Vcs,
 };
-use eframe::egui::{self, Align, Align2, Layout, PointerButton, Popup, Pos2, RichText, ScrollArea, Sense, Stroke, TextEdit, Ui, vec2};
+use eframe::egui::{self, Align, Align2, Layout, Popup, Pos2, RichText, ScrollArea, Sense, Stroke, TextEdit, Ui, vec2};
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -28,6 +28,9 @@ pub struct EditRuns {
 
 /// How high the top row is.
 pub const HEADER: f32 = 40.0;
+
+/// How a program starts: without and with the debugger.
+const MODES: [(Icon, &str, &str); 2] = [(Icon::Play, "Run", "Just starts it"), (look::BUG, "Debug", "Starts it under the debugger, so breakpoints stop it")];
 
 /// Close, maximise and minimise, from right to left. Returns where maximise is.
 /// Maximised they fill the corner of the screen, so the mouse can't miss them; in
@@ -79,18 +82,30 @@ impl App {
         ui.spacing_mut().item_spacing.x = 4.0;
         let all = ui.max_rect();
         ui.horizontal_centered(|ui| {
-            let logo = self.logo.get_or_insert_with(|| {
-                let sharp = egui::TextureOptions::LINEAR.with_mipmap_mode(Some(egui::TextureFilter::Linear));
-                ui.ctx().load_texture("logo", egui::ColorImage::from_rgba_unmultiplied([64, 64], crate::LOGO), sharp)
-            });
-            ui.add(egui::Image::new((logo.id(), vec2(20.0, 20.0))));
-            ui.add_space(6.0);
-            // A narrow window leaves out what the menu and shortcuts have too.
-            let width = all.width();
-            if !self.at_home {
-                self.header_left(ui, t, width);
+            // The picture for this screen, pixel by pixel.
+            const LOGO: f32 = 24.0;
+            let want = (LOGO * ui.ctx().pixels_per_point()).round() as usize;
+            let look = (t.icon(&self.cfg.icon), want);
+            if self.logo.as_ref().is_none_or(|l| l.0 != look) {
+                let px = crate::icon::draw(&look.0, want).concat();
+                self.logo = Some((look, ui.ctx().load_texture("logo", egui::ColorImage::from_rgba_unmultiplied([want, want], &px), egui::TextureOptions::LINEAR)));
             }
-            let from = ui.cursor().min.x + 4.0;
+            if let Some((_, logo)) = &self.logo {
+                let (r, resp) = ui.allocate_exact_size(vec2(LOGO, LOGO), if self.at_home { Sense::hover() } else { Sense::click() });
+                if !self.at_home && resp.hovered() {
+                    ui.painter().rect_filled(r.expand(3.0), t.small_radius(), t.hover());
+                }
+                egui::Image::new((logo.id(), r.size())).paint_at(ui, r);
+                if !self.at_home {
+                    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Start page"));
+                    if resp.on_hover_text("Start page").clicked() {
+                        self.ask = Some(crate::app::Ask::Home);
+                    }
+                }
+            }
+            ui.add_space(6.0);
+            // A narrow window leaves out what the menu and keybinds have too.
+            let width = all.width();
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let max = window_buttons(ui, t, all);
                 if !self.at_home {
@@ -98,6 +113,13 @@ impl App {
                     self.header_right(ui, t, width);
                 }
                 let to = ui.min_rect().min.x - 4.0;
+                // The left side gets what is left.
+                let from = ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    if !self.at_home {
+                        self.header_left(ui, t, width);
+                    }
+                    ui.cursor().min.x + 4.0
+                }).inner;
                 // An open menu closes with a click beside it, so then the
                 // click has to come here and not to Windows.
                 let to = if Popup::is_any_open(ui.ctx()) { from } else { to };
@@ -133,11 +155,13 @@ impl App {
         let p = drop(ui, t, None, &name);
         self.anchor("project", &p);
         Popup::menu(&p).width(340.0).show(|ui| self.project_popup(ui, t));
-        if width >= 860.0 && self.changes.vcs.is_some() {
+        // Some of the bar stays empty, to move the window by.
+        let room = ui.available_width() - 24.0;
+        if room >= 90.0 && self.changes.vcs.is_some() {
             let b = if self.changes.status.branch.is_empty() { "…".to_owned() } else { self.changes.status.branch.clone() };
-            let b = drop(ui, t, Some((Icon::Branch, t.muted())), &b);
+            let b = look::drop_within(ui, t, Some((Icon::Branch, t.muted())), &b, room).on_hover_text(&b);
             self.anchor("branch", &b);
-            Popup::menu(&b).width(240.0).show(|ui| self.branch_popup(ui, t));
+            Popup::menu(&b).width(300.0).show(|ui| self.branch_popup(ui, t));
         }
     }
 
@@ -146,8 +170,8 @@ impl App {
         if width >= 640.0 && icon_button(ui, t, look::SETTINGS, &self.tip("Settings", "Settings"), false, None).clicked() {
             self.run(Cmd::Settings);
         }
-        if width >= 640.0 && icon_button(ui, t, look::SEARCH, &self.tip("Go to file", "Go to file"), false, None).clicked() {
-            self.run(Cmd::OpenFile);
+        if width >= 640.0 && icon_button(ui, t, look::SEARCH, &self.tip("Search everywhere", "Search everywhere"), false, None).clicked() {
+            self.run(Cmd::Everywhere);
         }
         if self.root.is_some() {
             ui.add_space(14.0);
@@ -246,6 +270,10 @@ impl App {
             self.push();
             ui.close();
         }
+        ui.separator();
+        if self.sources(ui, t) {
+            ui.close();
+        }
     }
 
     // ---- running ----
@@ -253,13 +281,9 @@ impl App {
     /// Drawn from right to left.
     fn run_buttons(&mut self, ui: &mut Ui, t: &Theme, width: f32) {
         let running = self.running(&self.runs.picked);
-        let held = self.debug.session.as_ref().map(|s| s.paused());
-        // Only the button it was started with lights up. A build before debugging counts as debugging.
-        let debugging = self.jobs.iter().any(|j| j.pid.is_some() && Some(&j.root) == self.root.as_ref() && j.config.as_ref().is_some_and(|c| c.debug && c.name == self.runs.picked));
-        let plain = running && !debugging;
-        let debugging = debugging || (held.is_some() && !plain);
+        let held = self.debug.session.as_ref().is_some_and(|s| s.paused());
         let any = self.jobs.iter().any(|j| j.pid.is_some());
-        let solid = |ui: &mut Ui, i: Icon, tip: &str, on: Option<egui::Color32>| {
+        let solid = |ui: &mut Ui, i: Icon, tip: &str, quiet: egui::Color32, on: Option<egui::Color32>| {
             let (r, resp) = ui.allocate_exact_size(vec2(28.0, 26.0), Sense::click());
             let c = match on {
                 Some(c) => {
@@ -267,8 +291,7 @@ impl App {
                     ui.painter().rect_filled(r, t.small_radius(), if resp.hovered() { c.lerp_to_gamma(t.fg, 0.2) } else { c });
                     t.fg
                 }
-                None if ["Run", "Debug", "Continue"].iter().any(|s| tip.starts_with(s)) => t.green(),
-                None => t.muted().gamma_multiply(0.5),
+                None => quiet,
             };
             if on.is_none() && resp.hovered() {
                 ui.painter().rect_filled(r, t.small_radius(), t.hover());
@@ -277,45 +300,113 @@ impl App {
             resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tip));
             resp.on_hover_text(tip)
         };
-        if solid(ui, Icon::Stop, &self.tip("Stop", "Stop"), any.then_some(t.red())).clicked() {
+        if solid(ui, Icon::Stop, &self.tip("Stop", "Stop"), t.muted().gamma_multiply(0.5), any.then_some(t.red())).clicked() {
             self.run(Cmd::Stop);
         }
-        if solid(ui, look::BUG, &self.tip("Debug", "Debug"), debugging.then_some(t.green())).clicked() {
-            self.run(if held.is_some() { Cmd::DebugPanel } else { Cmd::Debug });
-        }
-        let tip = self.tip(if held == Some(true) { "Continue" } else if plain { "Restart" } else if running { "Run without the debugger" } else { "Run" }, "Run or restart");
-        if solid(ui, if plain && held != Some(true) { look::RERUN } else { Icon::Play }, &tip, plain.then_some(t.green())).clicked() {
+        let (i, does) = match (held, running) {
+            (true, _) => (Icon::Play, "Continue"),
+            (_, true) => (look::RERUN, if self.runs.debug { "Restart and debug" } else { "Restart" }),
+            _ => (Icon::Play, if self.runs.debug { "Debug" } else { "Run" }),
+        };
+        if solid(ui, i, &self.tip(does, "Run or restart"), t.green(), (running && !held).then_some(t.green())).clicked() {
             self.run(Cmd::Run);
         }
         ui.add_space(4.0);
-        let name = if self.runs.picked.is_empty() { "Add configuration…".to_owned() } else { self.runs.picked.clone() };
+        let name = self.runs.current().map_or("Add configuration…".to_owned(), |c| {
+            let (target, way) = c.parts();
+            let what = if way.is_empty() { target.to_owned() } else { format!("{target} · {way}") };
+            format!("{} · {}", look::short(&what, 25), MODES[self.runs.debug as usize].1)
+        });
         let web = self.runs.current().is_some_and(|c| !c.url.is_empty());
-        let r = drop(ui, t, Some((if web { Icon::Glyph('\u{E774}') } else { look::TERMINAL }, if running { t.green() } else { t.muted() })), &name);
+        let lead = if self.runs.debug { look::BUG } else if web { Icon::Glyph('\u{E774}') } else { look::TERMINAL };
+        let r = drop(ui, t, Some((lead, if running { t.green() } else { t.muted() })), &name);
         self.anchor("run", &r);
         if self.runs.list.is_empty() {
             if r.clicked() {
                 self.run(Cmd::EditRuns);
             }
         } else {
-            Popup::menu(&r).width(340.0).show(|ui| self.run_popup(ui, t));
+            // Each column is a choice of its own, so it stays open.
+            let wide = (ui.ctx().content_rect().width() - 40.0).min(620.0);
+            Popup::menu(&r).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+                ui.set_width(wide);
+                self.run_popup(ui, t);
+            });
         }
         if width >= 560.0 && icon_button(ui, t, look::BUILD, &self.tip("Build", "Build"), false, None).clicked() {
             self.run(Cmd::Build);
         }
     }
 
+    /// What to start, as what, and with or without the debugger.
     fn run_popup(&mut self, ui: &mut Ui, t: &Theme) {
-        for c in self.runs.list.clone() {
-            let on = c.name == self.runs.picked;
-            let live = self.running(&c.name);
-            let r = look::line(ui, t, Some((if on { Icon::Glyph('\u{E73E}') } else { Icon::Play }, if live { t.green() } else if on { t.accent } else { t.muted() })), &c.name, if live { "running" } else { "" }, on);
-            if r.on_hover_text("Click to choose, double-click to run").clicked() {
-                self.pick_run(&c.name);
-                if ui.input(|i| i.pointer.button_double_clicked(PointerButton::Primary)) {
-                    self.run(Cmd::Run);
+        let Some(now) = self.runs.current().cloned() else { return };
+        let (target, way) = now.parts();
+        let mut pick = None;
+        let mut debug = self.runs.debug;
+        let choice = |ui: &mut Ui, text: &str, on: bool, live: bool| {
+            let icon = if on { Icon::Glyph('\u{E73E}') } else { Icon::Dot };
+            let color = if live { t.green() } else if on { t.accent } else { egui::Color32::TRANSPARENT };
+            look::line(ui, t, Some((icon, color)), text, "", on)
+        };
+        let gap = 14.0;
+        let all = ui.available_width() - 2.0 * gap;
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            let mut lines = vec![];
+            let mut column = |ui: &mut Ui, part: f32, title: &str, add: &mut dyn FnMut(&mut Ui)| {
+                ui.allocate_ui_with_layout(vec2(all * part, 0.0), Layout::top_down(Align::Min), |ui| {
+                    ui.set_width(all * part);
+                    ui.spacing_mut().item_spacing.y = 1.0;
+                    ui.horizontal(|ui| {
+                        ui.add_space(6.0);
+                        look::head(ui, t, title);
+                    });
+                    ui.add_space(2.0);
+                    ScrollArea::vertical().id_salt(title).max_height(320.0).min_scrolled_height(320.0).auto_shrink([false, true]).show(ui, |ui| add(ui));
+                });
+                lines.push(ui.cursor().min.x + gap / 2.0);
+                ui.add_space(gap);
+            };
+            column(ui, 0.36, "Target", &mut |ui| {
+                for name in self.runs.targets() {
+                    let live = self.runs.list.iter().any(|c| c.parts().0 == name && self.running(&c.name));
+                    if choice(ui, name, name == target, live).on_hover_text(name).clicked() {
+                        pick = self.runs.of_target(name).map(|c| c.name.clone());
+                    }
                 }
-                ui.close();
+            });
+            column(ui, 0.44, "Start as", &mut |ui| {
+                for c in self.runs.list.iter().filter(|c| c.parts().0 == target) {
+                    let name = if c.parts().1.is_empty() { "Default" } else { c.parts().1 };
+                    if choice(ui, name, c.parts().1 == way && c.name == now.name, self.running(&c.name)).on_hover_text(&c.name).clicked() {
+                        pick = Some(c.name.clone());
+                    }
+                }
+            });
+            let why = self.no_debugging();
+            column(ui, 0.2, "Mode", &mut |ui| {
+                for (on, (icon, name, tip)) in MODES.into_iter().enumerate() {
+                    let on = on == 1;
+                    let can = !on || why.is_none();
+                    let r = ui.add_enabled_ui(can, |ui| look::line(ui, t, Some((icon, if debug == on { t.accent } else { t.muted() })), name, "", debug == on)).inner;
+                    if r.on_hover_text(tip).on_disabled_hover_text(why.as_deref().unwrap_or("")).clicked() {
+                        debug = on;
+                    }
+                }
+            });
+            let high = ui.min_rect().y_range();
+            for x in &lines[..2] {
+                ui.painter().vline(*x, high, Stroke::new(1.0, t.border()));
             }
+        });
+        if debug != self.runs.debug {
+            self.runs.debug = debug;
+            self.keep_runs();
+        }
+        // Last, as not everything can be debugged.
+        if let Some(name) = pick {
+            self.pick_run(&name);
         }
         ui.separator();
         for (i, text, keys, cmd) in [(look::SETTINGS, "Edit configurations…", "", Cmd::EditRuns), (look::BUILD, "Build and other tasks…", "Ctrl+F5", Cmd::PickTask)] {
@@ -328,7 +419,8 @@ impl App {
 
     pub fn find_runs(&mut self) {
         if let Some(root) = &self.root {
-            self.runs = Runs::load(run::discover(&self.project, root, &self.solution, &self.cfg.unreal_configuration), root);
+            self.runs = Runs::load(run::discover(&self.project, root, &self.solution), root);
+            self.runs.debug &= self.no_debugging().is_none();
         }
     }
 
@@ -343,6 +435,7 @@ impl App {
     pub fn pick_run(&mut self, name: &str) {
         if self.runs.picked != name {
             self.runs.picked = name.into();
+            self.runs.debug &= self.no_debugging().is_none();
             self.keep_runs();
         }
     }
@@ -358,7 +451,7 @@ impl App {
     pub fn runs_ui(&mut self, ctx: &egui::Context, t: &Theme) {
         let Some(mut e) = self.editing.take() else { return };
         let (mut ok, mut no) = (false, false);
-        let names = Runs { list: e.list.clone(), picked: String::new() };
+        let names = Runs { list: e.list.clone(), ..Runs::default() };
         let r = egui::Modal::new(egui::Id::unique("runs")).frame(t.popup_frame(Stroke::new(t.shared.border, t.accent), t.radius(), 14)).show(ctx, |ui| {
             let size = ctx.content_rect().size();
             ui.set_width((size.x - 80.0).min(900.0));
@@ -377,7 +470,7 @@ impl App {
                         if ui.add_enabled_ui(now.is_some(), |ui| icon_button(ui, t, look::COPY, "Copy", false, None)).inner.clicked()
                             && let Some(c) = now.clone()
                         {
-                            e.list.push(Config { name: names.free_name(&c.name), own: true, ..c });
+                            e.list.push(Config { name: names.free_name(&c.name), own: true, target: String::new(), way: String::new(), ..c });
                             e.selected = e.list.len() - 1;
                         }
                         let own = now.is_some_and(|c| c.own);
@@ -426,7 +519,7 @@ impl App {
         });
         if ok {
             let picked = e.list.get(e.picked).map_or(String::new(), |c| c.name.clone());
-            self.runs = Runs { list: e.list, picked };
+            self.runs = Runs { list: e.list, picked, debug: self.runs.debug };
             self.keep_runs();
             self.find_runs();
         } else if !no && !r.backdrop_response.clicked() {
@@ -453,7 +546,7 @@ impl App {
             ui.add_space(4.0);
             let live = self.jobs.iter().any(|j| j.pid.is_some());
             let errors = self.intel.diags.values().flatten().any(|d| d.severity == 1);
-            let mut v = vec![(Bottom::Usages, look::USAGES, self.tip("Usages", ""), None), (Bottom::Search, look::SEARCH, self.tip("Find in project", "Find in project"), None), (Bottom::Problems, look::PROBLEMS, self.tip("Problems", "Problems"), errors.then_some(t.red())), (Bottom::Terminal, look::TERMINAL, self.tip("Terminal", "Terminal"), None), (Bottom::Debug, look::BUG, self.tip("Debug", "Debug panel"), self.debug.session.as_ref().map(|s| if s.paused() { t.yellow() } else { t.green() })), (Bottom::Output, Icon::Play, self.tip("Run", "Run output"), live.then_some(t.green()))];
+            let mut v = vec![(Bottom::Usages, look::USAGES, self.tip("Usages", ""), None), (Bottom::Problems, look::PROBLEMS, self.tip("Problems", "Problems"), errors.then_some(t.red())), (Bottom::Terminal, look::TERMINAL, self.tip("Terminal", "Terminal"), None), (Bottom::Debug, look::BUG, self.tip("Debug", "Debug panel"), self.debug.session.as_ref().map(|s| if s.paused() { t.yellow() } else { t.green() })), (Bottom::Output, Icon::Play, self.tip("Run", "Run output"), live.then_some(t.green()))];
             if !self.data.connections.is_empty() {
                 v.insert(0, (Bottom::Results, look::TABLE, "Query results".to_owned(), None));
             }
@@ -465,7 +558,7 @@ impl App {
                 }
                 if r.clicked() {
                     self.bottom = (!on).then_some(b);
-                    (self.focus_term, self.focus_query) = (!on && b == Bottom::Terminal, !on && b == Bottom::Search);
+                    self.focus_term = !on && b == Bottom::Terminal;
                 }
             }
         });
@@ -479,19 +572,11 @@ impl App {
             let path = self.doc().and_then(|d| d.path.clone()).map(|p| self.rel(&p));
             let mut parts = vec![self.solution.name.clone()];
             parts.extend(path.iter().flat_map(|p| p.split(['/', '\\'])).map(str::to_owned));
-            for (n, p) in parts.iter().filter(|p| !p.is_empty()).enumerate() {
-                if n > 0 {
-                    let (r, _) = ui.allocate_exact_size(vec2(8.0, 12.0), Sense::hover());
-                    look::icon(ui.painter(), r.center(), 7.0, t.muted(), look::RIGHT);
-                }
-                ui.label(muted(p));
-            }
-            if path.is_some() && icon_small(ui, t, look::TARGET, "Show this file in the solution").clicked() {
-                self.run(Cmd::Reveal);
-            }
+            parts.retain(|p| !p.is_empty());
+            // The right side comes first, the path gets what is left.
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 14.0;
-                if ui.add(egui::Label::new(muted(&t.name)).sense(Sense::click())).on_hover_text("Change the master theme").clicked() {
+                if ui.add(egui::Label::new(muted(&t.name)).sense(Sense::click())).on_hover_text("Change the theme").clicked() {
                     self.run(Cmd::PickTheme);
                 }
                 if let Some(d) = self.doc() {
@@ -508,10 +593,49 @@ impl App {
                 if !s.is_empty() {
                     ui.label(muted(&s));
                 }
-                let (text, bad) = &self.status;
+                let mut busy: Vec<_> = self.updates.busy().map(|s| (s.to_owned(), None)).into_iter().collect();
+                busy.extend(self.intel_busy());
+                busy_ui(ui, t, &busy);
+                let (text, bad) = self.status.clone();
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 5.0;
+                    let font = egui::TextStyle::Small.resolve(ui.style());
+                    let wide = |s: &str| ui.painter().layout_no_wrap(s.to_owned(), font.clone(), t.muted()).size().x;
+                    // A message keeps some room, however long the path is.
+                    let all = ui.available_width();
+                    let message = if text.is_empty() { 0.0 } else { (wide(&text) + 20.0).min(0.4 * all) };
+                    let room = all - message - if path.is_some() { 30.0 } else { 0.0 };
+                    let widths: Vec<f32> = parts.iter().map(|p| wide(p)).collect();
+                    let (first, from) = crumbs(&widths, 18.0, wide("…"), room);
+                    let mut shown: Vec<&str> = vec![];
+                    if first {
+                        shown.push(&parts[0]);
+                    }
+                    if from > first as usize {
+                        shown.push("…");
+                    }
+                    shown.extend(parts[from..].iter().map(String::as_str));
+                    let left = ui.cursor().min.x;
+                    for (n, p) in shown.iter().enumerate() {
+                        if n > 0 {
+                            let (r, _) = ui.allocate_exact_size(vec2(8.0, 12.0), Sense::hover());
+                            look::icon(ui.painter(), r.center(), 7.0, t.muted(), look::RIGHT);
+                        }
+                        // Only a name that is too long by itself is cut off.
+                        let most = (left + room - ui.cursor().min.x).max(0.0);
+                        let r = ui.scope(|ui| {
+                            ui.set_max_width(most.max(1.0));
+                            ui.add(egui::Label::new(muted(p)).truncate())
+                        });
+                        if *p == "…" {
+                            r.inner.on_hover_text(parts.join(" › "));
+                        }
+                    }
+                    if path.is_some() && icon_small(ui, t, look::TARGET, "Show this file in the solution").clicked() {
+                        self.run(Cmd::Reveal);
+                    }
                     ui.add_space(12.0);
-                    ui.add(egui::Label::new(RichText::new(text).color(if *bad { t.red() } else { t.fg })).truncate()).on_hover_text(text);
+                    ui.add(egui::Label::new(RichText::new(&text).color(if bad { t.red() } else { t.fg })).truncate()).on_hover_text(&text);
                 });
             });
         });
@@ -536,11 +660,8 @@ impl App {
     pub fn solution_panel(&mut self, ui: &mut Ui, t: &Theme) {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 2.0;
-            for (plain, name) in [(false, "Solution"), (true, "Files")] {
-                let on = self.plain_files == plain;
-                if ui.add(egui::Button::new(RichText::new(name).color(if on { t.fg } else { t.muted() })).fill(if on { t.picked() } else { egui::Color32::TRANSPARENT }).stroke(Stroke::NONE)).clicked() {
-                    self.plain_files = plain;
-                }
+            if let Some(n) = look::views(ui, t, "files", &["Solution", "Files"], self.plain_files as usize) {
+                self.plain_files = n == 1;
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if icon_button(ui, t, look::HIDE, "Hide", false, None).clicked() {
@@ -572,9 +693,12 @@ impl App {
         let mut area = ScrollArea::vertical().auto_shrink(false);
         if let Some(n) = self.scroll_to.take().and_then(|p| rows.iter().position(|r| r.key == p)) {
             area = area.vertical_scroll_offset((n as f32 * h - ui.available_height() / 2.0).max(0.0));
+        } else if let Some(n) = self.tree_to {
+            area = area.vertical_scroll_offset(n as f32 * h);
         }
+        self.tree_to = None;
         let (mut toggle, mut show) = (None, None);
-        area.show_rows(ui, h, rows.len(), |ui, range| {
+        let seen = area.show_rows(ui, h, rows.len(), |ui, range| {
             for row in &rows[range] {
                 let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::click());
                 let on = active.as_deref() == Some(&row.key);
@@ -607,6 +731,7 @@ impl App {
                 r.context_menu(|ui| self.row_menu(ui, t, row));
             }
         });
+        self.tree_top = (seen.state.clamped_offset().y / h).round() as usize;
         if let Some(k) = toggle
             && !self.open_dirs.remove(&k)
         {
@@ -638,7 +763,7 @@ impl App {
             self.open(&key);
         }
         if row.what == What::Project {
-            let dotnet = key.extension().is_some_and(|e| e == "csproj" || e == "fsproj");
+
             let runs: Vec<String> = self.runs.list.iter().map(|c| c.name.clone()).filter(|n| *n == row.name || n.starts_with(&format!("{}: ", row.name))).collect();
             for n in runs {
                 if done(ui, &format!("Run {n}")) {
@@ -646,11 +771,10 @@ impl App {
                     self.run(Cmd::Run);
                 }
             }
-            if dotnet {
-                for (text, verb) in [("Build", "build"), ("Clean", "clean")] {
-                    if done(ui, &format!("{text} {}", row.name)) {
-                        self.start(Task { name: format!("{text} {}", row.name), program: "dotnet".into(), args: vec![verb.into(), key.display().to_string()], ..Task::default() });
-                    }
+            let root = self.root.clone().unwrap_or_default();
+            for task in self.project.row_tasks(&root, &key, &row.name) {
+                if done(ui, &task.name) {
+                    self.start(task);
                 }
             }
             if done(ui, "Edit project file") {
@@ -660,8 +784,16 @@ impl App {
         }
         if real {
             let dir = if matches!(row.what, What::Dir | What::Solution) { key.clone() } else { key.parent().unwrap_or(&key).to_path_buf() };
+            if let Some(menu) = self.class_menu().map(str::to_owned)
+                && done(ui, &menu)
+            {
+                self.create_class(&dir);
+            }
             if done(ui, "New file…") {
                 self.naming = Some((Naming::NewFile(dir.clone()), String::new()));
+            }
+            if self.has_templates() && done(ui, "New from template…") {
+                self.create_from_template(&dir);
             }
             if done(ui, "New folder…") {
                 self.naming = Some((Naming::NewFolder(dir.clone()), String::new()));
@@ -700,7 +832,7 @@ impl App {
 
     // ---- files ----
 
-    fn relist(&mut self) {
+    pub fn relist(&mut self) {
         self.listing.clear();
         self.reindex();
         self.refresh_changes();
@@ -803,18 +935,64 @@ fn icon_small(ui: &mut Ui, t: &Theme, i: Icon, tip: &str) -> egui::Response {
     resp.on_hover_text(tip)
 }
 
+/// Which parts of a path fit: whether the first does, and from which one on
+/// the rest does. What is between them becomes "…". The last always stays.
+fn crumbs(widths: &[f32], gap: f32, dots: f32, room: f32) -> (bool, usize) {
+    let n = widths.len();
+    let sum = |w: &[f32]| w.iter().map(|w| w + gap).sum::<f32>();
+    if n < 2 || sum(widths) - gap <= room {
+        return (false, 0);
+    }
+    let fits = |from: usize, before: f32| before + dots + gap + sum(&widths[from..]) - gap <= room;
+    if let Some(from) = (2..n).find(|from| fits(*from, widths[0] + gap)) {
+        return (true, from);
+    }
+    (false, n - 1)
+}
+
+/// The first thing that goes on in the background with its bar, and how many
+/// more there are. For a row from right to left.
+pub fn busy_ui(ui: &mut Ui, t: &Theme, all: &[(String, Option<f32>)]) {
+    let Some((what, part)) = all.first() else { return };
+    let short = if what.chars().count() > 50 { what.chars().take(49).chain(['…']).collect() } else { what.clone() };
+    let r = ui.scope(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        if all.len() > 1 {
+            ui.label(RichText::new(format!("+{}", all.len() - 1)).color(t.muted()));
+        }
+        let (r, _) = ui.allocate_exact_size(vec2(90.0, 4.0), Sense::hover());
+        let (from, to) = if let Some(part) = part {
+            (r.left(), r.left() + part * r.width())
+        } else {
+            // How far it is isn't known, so a piece runs through again and again.
+            ui.ctx().request_repaint_after(Duration::from_millis(30));
+            let piece = 0.35 * r.width();
+            let turn = (ui.input(|i| i.time) / 1.4).fract() as f32;
+            let from = r.left() - piece + turn * (r.width() + piece);
+            (from.max(r.left()), (from + piece).min(r.right()))
+        };
+        ui.painter().rect_filled(r, 2.0, t.hover());
+        ui.painter().rect_filled(egui::Rect::from_x_y_ranges(from..=to, r.y_range()), 2.0, t.accent);
+        ui.label(RichText::new(short).color(t.muted()));
+    });
+    // On top of the text, which would keep the pointer to itself.
+    ui.interact(r.response.rect, ui.scope_id().with("busy"), Sense::hover()).on_hover_ui(|ui| {
+        for (what, part) in all {
+            ui.label(part.map_or(what.clone(), |p| format!("{what} ({:.0}%)", p * 100.0)));
+        }
+        ui.label(RichText::new("You can go on working").color(t.muted()));
+    });
+}
+
 fn row_icon(p: &egui::Painter, at: Pos2, row: &Row, t: &Theme) {
     match row.what {
         What::Solution => look::icon(p, at, 14.0, t.accent, look::SOLUTION),
         What::Group | What::Dir => look::icon(p, at, 14.0, if row.what == What::Group { t.accent } else { t.muted() }, look::FOLDER),
         What::Project if row.key.extension().is_some_and(|e| e == "sqlproj") => look::icon(p, at, 14.0, t.ansi[6], Icon::Database),
-        What::Project if row.key.extension().is_some_and(|e| e == "uproject" || e == "uplugin") => {
-            p.rect_stroke(egui::Rect::from_center_size(at, vec2(18.0, 14.0)), 3.0, Stroke::new(1.0, t.ansi[4]), egui::StrokeKind::Inside);
-            p.text(at, Align2::CENTER_CENTER, "U", egui::FontId::monospace(10.0), t.ansi[4]);
-        }
+
         What::Project => {
             // Cargo.toml and the like look like the language they are for.
-            let own = crate::language::project_file(&row.key).and_then(|p| Some(format!("a.{}", p.languages.first()?.ending)));
+            let own = crate::language::project_file(&row.key).filter(|_| crate::language::of_file(&row.key).is_none()).and_then(|p| Some(format!("a.{}", p.languages.first()?.ending)));
             look::file_icon(p, at, own.as_deref().map_or(&row.key, Path::new), t, true)
         }
         What::Dependencies => look::icon(p, at, 13.0, t.muted(), look::USAGES),
@@ -854,5 +1032,23 @@ fn form(ui: &mut Ui, t: &Theme, c: &mut Config, id: usize) {
     field(ui, "Run this first", &mut c.before, "a build command, for example", 1);
     field(ui, "Open in the browser once it listens", &mut c.url, "https://localhost:5001", 1);
     field(ui, "Environment, one NAME=value per line", &mut c.env, "ASPNETCORE_ENVIRONMENT=Development", 3);
-    crate::theme::plain(ui).checkbox(&mut c.keep, "A program of its own: it stays open when Grimoire closes, and shows no output here");
+    crate::theme::plain(ui).checkbox(&mut c.keep, "A program of its own: it stays open when Codex closes, and shows no output here");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_long_path_loses_its_middle() {
+        let w = [50.0; 5];
+        let at = |room| crumbs(&w, 10.0, 8.0, room);
+        assert_eq!(at(290.0), (false, 0));
+        assert_eq!(at(289.0), (true, 2));
+        assert_eq!(at(200.0), (true, 3));
+        assert_eq!(at(130.0), (true, 4));
+        assert_eq!(at(100.0), (false, 4));
+        assert_eq!(at(-5.0), (false, 4));
+        assert_eq!(crumbs(&[50.0], 10.0, 8.0, 5.0), (false, 0));
+    }
 }

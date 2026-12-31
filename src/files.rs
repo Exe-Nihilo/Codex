@@ -1,13 +1,9 @@
-//! Finding files in a project and searching their contents, in the background.
+//! Finding files in a project, and by parts of their names.
 
 use std::{
     collections::HashSet,
     fs,
     path::{Path, PathBuf},
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
 };
 
 /// Generated or tool-owned folders that are never worth showing.
@@ -65,50 +61,13 @@ pub fn index(root: &Path) -> Vec<PathBuf> {
     out
 }
 
+/// A place in a file, and its line.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Hit {
     pub path: PathBuf,
     pub line: usize,
     pub col: usize,
     pub text: String,
-}
-
-/// Case matters only if the search has a capital letter. A newer search
-/// changes `current`, which stops this one.
-pub fn search(files: &[PathBuf], needle: &str, limit: usize, current: &Arc<AtomicU64>, mine: u64) -> Vec<Hit> {
-    let exact = needle.chars().any(char::is_uppercase);
-    let want = if exact { needle.to_owned() } else { needle.to_lowercase() };
-    let mut hits = vec![];
-    if want.is_empty() {
-        return hits;
-    }
-    for path in files {
-        if current.load(Ordering::Relaxed) != mine || hits.len() >= limit {
-            break;
-        }
-        if fs::metadata(path).map_or(true, |m| m.len() > 4 << 20) {
-            continue;
-        }
-        let Ok(bytes) = fs::read(path) else { continue };
-        let text = String::from_utf8_lossy(&bytes);
-        for (n, line) in text.lines().enumerate() {
-            let folded;
-            let hay = if exact {
-                line
-            } else {
-                folded = line.to_lowercase();
-                &folded
-            };
-            if let Some(i) = hay.find(&want) {
-                let shown: String = line.trim().chars().take(240).collect();
-                hits.push(Hit { path: path.clone(), line: n, col: hay[..i].chars().count(), text: shown });
-                if hits.len() >= limit {
-                    break;
-                }
-            }
-        }
-    }
-    hits
 }
 
 /// Letters must appear in order. Matches at word starts and in a row score higher.
@@ -142,17 +101,5 @@ mod tests {
         let a = fuzzy_path("nav", "Web/UI/NavBar.razor").unwrap();
         assert!(a > fuzzy_path("nav", "native/assets/view.cs").unwrap());
         assert!(fuzzy_path("Doc", "src/doc.rs").unwrap() > fuzzy_path("Doc", "src/docker.rs").unwrap());
-    }
-
-    #[test]
-    fn search_reports_positions_and_can_be_cancelled() {
-        let p = std::env::temp_dir().join(format!("grimoire-search-{}.txt", std::process::id()));
-        fs::write(&p, "one\n  é Two two\n").unwrap();
-        let cur = Arc::new(AtomicU64::new(1));
-        let h = search(&[p.clone()], "two", 10, &cur, 1);
-        assert_eq!((h.len(), h[0].line, h[0].col), (1, 1, 4));
-        assert!(search(&[p.clone()], "TWO", 10, &cur, 1).is_empty());
-        assert!(search(&[p.clone()], "two", 10, &cur, 2).is_empty());
-        fs::remove_file(p).unwrap();
     }
 }

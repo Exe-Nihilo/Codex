@@ -1,10 +1,11 @@
 {
   "name": "C++",
   "about": "C++ and shaders: code help and debugging, also in Unreal projects",
+  "code_colours": "rider",
   "languages": [
-    { "files": ["cpp", "cc", "c"], "like": "cpp", "icon": "C+", "colour": "blue", "debug": true },
-    { "files": ["h", "hpp", "inl"], "like": "cpp", "icon": "H", "colour": "magenta", "debug": true },
-    { "files": ["usf", "ush", "hlsl"], "like": "cpp", "icon": "fx", "colour": "cyan", "debug": true }
+    { "files": ["cpp", "cc", "c"], "like": "cpp", "icon": "C+", "colour": "blue", "debug": true, "regions": ["#pragma region", "#pragma endregion"] },
+    { "files": ["h", "hpp", "inl"], "like": "cpp", "icon": "H", "colour": "magenta", "debug": true, "regions": ["#pragma region", "#pragma endregion"] },
+    { "files": ["usf", "ush", "hlsl"], "like": "cpp", "icon": "fx", "colour": "cyan", "debug": true, "regions": ["#pragma region", "#pragma endregion"] }
   ],
   "settings": [
     { "key": "index", "type": "switch", "name": "Look through the whole project", "default": true,
@@ -13,7 +14,33 @@
   "server": {
     "name": "clangd",
     "run": "clangd",
-    "args": ["--background-index={set.index}", "--header-insertion=never", "-j=4", "--limit-results=100"],
+    "args": ["--background-index={set.index}", "--header-insertion=never", "--fallback-style=Microsoft", "-j=4", "--limit-results=100"],
     "reader": "unreal"
-  }
+  },
+  "templates": [
+    { "name": "C++ class", "about": "A header and its source", "files": [
+      { "name": "{name}.h", "text": [
+        "#pragma once",
+        "",
+        "class {name}",
+        "{",
+        "public:",
+        "\t{name}();",
+        "};"
+      ] },
+      { "name": "{name}.cpp", "text": [
+        "#include \"{name}.h\"",
+        "",
+        "{name}::{name}()",
+        "{",
+        "}"
+      ] }
+    ] },
+    { "name": "C++ header", "about": "Only a header", "files": [
+      { "name": "{name}.h", "text": [
+        "#pragma once",
+        ""
+      ] }
+    ] }
+  ]
 }

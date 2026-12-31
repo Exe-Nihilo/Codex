@@ -2,7 +2,8 @@
 
 use crate::{
     db::Connection,
-    syntax::{Highlighter, Lang},
+    fold::{Fold, Kind, Rows},
+    syntax::{Highlighter, Lang, Tok},
 };
 use ropey::Rope;
 use std::{
@@ -34,6 +35,22 @@ pub struct Diag {
     /// 1 = error, 2 = warning, 3 = info, 4 = hint
     pub severity: u8,
     pub message: String,
+    /// Not needed, so it is shown in gray.
+    pub faded: bool,
+    /// An include or using that nothing needs.
+    pub unused: bool,
+    /// As the server said it, to ask what can be done about it.
+    pub raw: crate::json::Json,
+}
+
+/// A name in the code and what it is, as the language server says.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Name {
+    pub line: usize,
+    /// In UTF-16 units, as servers count.
+    pub col: usize,
+    pub len: usize,
+    pub tok: Tok,
 }
 
 pub struct Doc {
@@ -46,6 +63,10 @@ pub struct Doc {
     /// Column kept while moving up and down through shorter lines.
     pub want_col: Option<usize>,
     pub reveal: bool,
+    /// The first line that is seen, as of the last picture.
+    pub top: usize,
+    /// The next picture begins with that line.
+    pub to_top: bool,
     pub readonly: Option<String>,
     pub version: i32,
     pub lang: Lang,
@@ -53,12 +74,27 @@ pub struct Doc {
     pub database: Option<Connection>,
     pub hl: Highlighter,
     pub diags: Vec<Diag>,
+    /// The version and file that were last looked through for mistakes.
+    pub checked: Option<(i32, PathBuf)>,
+    /// In the order of the text.
+    pub names: Vec<Name>,
     pub disk_changed: bool,
     /// Breakpoints and where a debugged program stands, for the next picture.
     pub gutter: crate::editor::Gutter,
+    /// What stands above lines, and what it was last worked out for.
+    pub notes: Vec<crate::blueprints::Note>,
+    pub noted: (i32, u32, bool),
     /// Lines that came and went: where, whether from its start, how many went
     /// and how many came. Whoever keeps lines of this file takes them.
     pub shifts: Vec<(usize, bool, usize, usize)>,
+    /// What can be collapsed, in the order in which it begins.
+    pub folds: Vec<Fold>,
+    /// Whether anything of its kind of file can be.
+    pub foldable: bool,
+    /// The version that was last looked through for it. 0 = none yet.
+    pub folds_asked: i32,
+    /// First lines of what was collapsed before the file was read again.
+    reclose: Vec<String>,
     /// Longest line so far, for horizontal scrolling. 0 = not measured yet.
     pub widest: usize,
     crlf: bool,
@@ -115,15 +151,25 @@ impl Doc {
             anchor: 0,
             want_col: None,
             reveal: false,
+            top: 0,
+            to_top: false,
             readonly: None,
             version: 1,
             lang,
             database: None,
             hl: Highlighter::default(),
             diags: vec![],
+            checked: None,
+            names: vec![],
             disk_changed: false,
             gutter: Default::default(),
             shifts: vec![],
+            folds: vec![],
+            foldable: false,
+            notes: vec![],
+            noted: (-1, 0, false),
+            folds_asked: 0,
+            reclose: vec![],
             widest: 0,
             crlf: false,
             bom: false,
@@ -161,12 +207,14 @@ impl Doc {
         self.title = to.file_name().unwrap_or_default().to_string_lossy().into_owned();
         self.lang = Lang::of(&to);
         self.path = Some(to);
+        self.folds_asked = 0;
     }
     /// What its ending means may have changed.
     pub fn look_again(&mut self) {
         if let Some(p) = &self.path {
             self.lang = Lang::of(p);
             self.hl = Default::default();
+            self.folds_asked = 0;
         }
     }
     pub fn dirty(&self) -> bool {
@@ -257,6 +305,7 @@ impl Doc {
         let old = self.rope.to_string();
         if old != l.text {
             let cursor = self.cursor;
+            self.reclose = self.folds.iter().filter(|f| f.closed).map(|f| self.line_text(f.from)).collect();
             self.break_undo();
             self.raw_replace(0..self.rope.len_chars(), &l.text);
             self.break_undo();
@@ -282,6 +331,16 @@ impl Doc {
         self.want_col = None;
         self.reveal = true;
         self.break_undo();
+    }
+    /// The line and column of the cursor, and the first line that is seen.
+    pub fn place(&self) -> [usize; 3] {
+        let line = self.line_of(self.cursor);
+        [line, self.cursor - self.rope.line_to_char(line), self.top]
+    }
+    /// Goes back to such a place, as far as the text still has it.
+    pub fn put(&mut self, [line, col, top]: [usize; 3]) {
+        self.set_cursor(self.at(line, col), false);
+        (self.reveal, self.top, self.to_top) = (false, top.min(self.rope.len_lines() - 1), true);
     }
     pub fn select(&mut self, r: Range<usize>) {
         self.set_cursor(r.start, false);
@@ -355,8 +414,23 @@ impl Doc {
     fn apply(&mut self, e: &Edit) {
         let at = self.rope.char_to_line(e.at);
         self.hl.invalidate(at);
+        self.move_names(e);
         let ends = |s: &str| s.matches('\n').count();
         let (gone, new) = (ends(&e.removed), ends(&e.inserted));
+        if gone + new > 0 {
+            let whole = self.rope.line_to_char(at) == e.at && (gone == 0 || e.removed.ends_with('\n'));
+            self.move_folds(at, whole, gone, new);
+        }
+        if gone + new > 0 && !self.diags.is_empty() {
+            // Problems stay with their lines until the server has looked again.
+            // Those of lines that went, or were cut in two, are gone.
+            let whole = self.rope.line_to_char(at) == e.at && (gone == 0 || e.removed.ends_with('\n'));
+            let from = if whole { at + gone } else { at + gone + 1 };
+            self.diags.retain(|d| d.start.0 >= from || (d.end.0 < at) || (!whole && d.end.0 == at));
+            for d in self.diags.iter_mut().filter(|d| d.start.0 >= from) {
+                (d.start.0, d.end.0) = (d.start.0 + new - gone, d.end.0 + new - gone);
+            }
+        }
         // Everything at once is a file read again: nobody knows what moved.
         if gone + new > 0 && e.removed.len() < self.rope.len_bytes() {
             self.shifts.push((at, self.rope.line_to_char(at) == e.at, gone, new));
@@ -370,6 +444,129 @@ impl Doc {
         self.version += 1;
         self.want_col = None;
         self.reveal = true;
+    }
+
+    /// Known names go along with the text until the server has looked again, so
+    /// that colours don't flicker while typing.
+    fn move_names(&mut self, e: &Edit) {
+        if self.names.is_empty() {
+            return;
+        }
+        let units = |s: &str| s.encode_utf16().count();
+        let from = self.to_lsp(e.at);
+        let after = |s: &str| match s.rsplit_once('\n') {
+            Some((all, last)) => (from.0 + all.matches('\n').count() + 1, units(last)),
+            None => (from.0, from.1 + units(s)),
+        };
+        let (end, to) = (after(&e.removed), after(&e.inserted));
+        let word = |s: &str| s.chars().all(|c| c.is_alphanumeric() || c == '_');
+        self.names.retain_mut(|n| {
+            let last = (n.line, n.col + n.len);
+            if (n.line, n.col) <= from && end <= last && word(&e.inserted) {
+                // Written into or at the end of the name itself.
+                n.len = n.len + to.1 - end.1;
+            } else if (n.line, n.col) >= end {
+                if n.line == end.0 {
+                    n.col = n.col - end.1 + to.1;
+                }
+                n.line = n.line - end.0 + to.0;
+            } else if last > from {
+                return false;
+            }
+            n.len > 0
+        });
+    }
+
+    /// The names in a line, as ranges of its characters. One that isn't exactly
+    /// a word any more is left out.
+    pub fn names_in(&self, line: usize, text: &str) -> Vec<(Range<usize>, Tok)> {
+        let from = self.names.partition_point(|n| n.line < line);
+        let here = self.names[from..].iter().take_while(|n| n.line == line);
+        let start = self.rope.line_to_char(line);
+        let chars: Vec<char> = if from < self.names.len() && self.names[from].line == line { text.chars().collect() } else { return vec![] };
+        let word = |i: usize| chars.get(i).is_some_and(|c| c.is_alphanumeric() || *c == '_');
+        here.map(|n| (self.from_lsp((line, n.col)) - start..self.from_lsp((line, n.col + n.len)) - start, n.tok))
+            .filter(|(r, _)| r.clone().all(word) && !word(r.end) && (r.start == 0 || !word(r.start - 1)))
+            .collect()
+    }
+
+    /// Folds stay with their lines until the text is looked through again.
+    /// `whole`: only complete lines came or went.
+    fn move_folds(&mut self, at: usize, whole: bool, gone: usize, new: usize) {
+        let end = at + gone;
+        self.folds.retain_mut(|f| {
+            if f.from > end || (whole && f.from == end) {
+                (f.from, f.to) = (f.from - gone + new, f.to - gone + new);
+                return true;
+            }
+            // Its first or last line went.
+            if f.from > at || (whole && f.from == at) || (f.to >= at && f.to < end) {
+                return false;
+            }
+            if f.to >= end {
+                f.to = f.to - gone + new;
+            }
+            f.to > f.from
+        });
+    }
+
+    /// Takes what was found in this text. What is collapsed stays so.
+    pub fn set_folds(&mut self, mut found: Vec<Fold>) {
+        let again = std::mem::take(&mut self.reclose);
+        for f in &mut found {
+            f.closed = self.folds.iter().any(|o| o.closed && (o.from, o.kind) == (f.from, f.kind)) || (!again.is_empty() && again.contains(&self.line_text(f.from)));
+        }
+        self.folds = found;
+        // Nothing closes over the cursor by itself.
+        self.open_at(self.line_of(self.cursor));
+    }
+
+    pub fn rows(&self) -> Rows {
+        Rows::new(&self.folds)
+    }
+
+    /// Opens everything that hides a line.
+    pub fn open_at(&mut self, line: usize) {
+        for f in self.folds.iter_mut().filter(|f| f.from < line && line <= f.to) {
+            f.closed = false;
+        }
+    }
+
+    /// Collapses or expands these. A cursor in what is hidden goes in front of it.
+    pub fn fold(&mut self, closed: bool, which: impl Fn(&Fold) -> bool) {
+        for f in self.folds.iter_mut().filter(|f| which(f)) {
+            f.closed = closed;
+        }
+        if let Some((line, _)) = self.rows().beside(self.line_of(self.cursor)) {
+            self.set_cursor(self.line_end(line), false);
+        }
+    }
+
+    /// Collapses the innermost part around the cursor that isn't yet.
+    pub fn collapse(&mut self) {
+        let line = self.line_of(self.cursor);
+        if let Some(from) = self.folds.iter().rev().find(|f| !f.closed && (f.from..=f.to).contains(&line)).map(|f| f.from) {
+            self.fold(true, |f| f.from == from);
+        }
+    }
+
+    pub fn expand(&mut self) {
+        let line = self.line_of(self.cursor);
+        self.fold(false, |f| f.from == line);
+    }
+
+    /// Collapses all of a kind.
+    pub fn collapse_all(&mut self, kind: Kind) {
+        self.fold(true, |f| f.kind == kind);
+    }
+
+    /// A place that can be seen: past what is hidden, or in front of it.
+    pub fn seen(&self, at: usize, forward: bool) -> usize {
+        match self.rows().beside(self.line_of(at)) {
+            Some((_, after)) if forward && after < self.rope.len_lines() => self.rope.line_to_char(after),
+            Some((before, _)) => self.line_end(before),
+            None => at,
+        }
     }
 
     fn width(&self, line: usize) -> usize {
@@ -701,8 +898,55 @@ mod tests {
         Doc::scratch(0, "t", t, Lang::Cpp)
     }
 
+    #[test]
+    fn folds_stay_with_their_lines() {
+        let mut seed = 11u64;
+        let mut r = |n: usize| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) as usize % n
+        };
+        for _ in 0..3000 {
+            let mut d = doc("a\nvoid f() {\n\tb();\n\tc();\n}\nd\nvoid g() {\n\te();\n}\nh\n");
+            d.set_folds(crate::fold::find(&d.rope, Lang::Cpp, None));
+            d.fold(true, |_| true);
+            assert_eq!(d.folds.len(), 2);
+            for _ in 0..3 {
+                let a = r(d.rope.len_chars() + 1);
+                let b = (a + r(12)).min(d.rope.len_chars());
+                d.replace(a..b, ["", "x", "\n", "x\ny", "x\n", "\n\n"][r(6)]);
+                assert!(d.folds.iter().all(|f| f.from < f.to && f.to < d.rope.len_lines()));
+                // One whose first line is whole is where it is found again.
+                for name in ["void f() {", "void g() {"] {
+                    let at = (0..d.rope.len_lines()).find(|l| d.line_text(*l) == name);
+                    if let (Some(at), true) = (at, d.folds.len() == 2) {
+                        assert!(d.folds.iter().any(|f| f.from == at), "{name} {:?} {:?}", d.folds, d.rope.to_string());
+                    }
+                }
+            }
+            for _ in 0..3 {
+                d.undo();
+                assert!(d.folds.iter().all(|f| f.from < f.to && f.to < d.rope.len_lines()));
+            }
+        }
+    }
+
+    #[test]
+    fn what_is_collapsed_stays_so_when_the_file_changes() {
+        let p = std::env::temp_dir().join(format!("codex-{}-folds.cpp", std::process::id()));
+        fs::write(&p, "void f() {\n}\nvoid g() {\n}\n").unwrap();
+        let mut d = Doc::open(0, &p).unwrap();
+        let look = |d: &mut Doc| d.set_folds(crate::fold::find(&d.rope, Lang::Cpp, None));
+        look(&mut d);
+        d.fold(true, |f| f.from == 2);
+        fs::write(&p, "int a;\nvoid f() {\n}\n\nvoid g() {\n}\n").unwrap();
+        assert!(d.reload());
+        look(&mut d);
+        assert_eq!(d.folds.iter().map(|f| (f.from, f.closed)).collect::<Vec<_>>(), [(1, false), (4, true)]);
+        fs::remove_file(p).unwrap();
+    }
+
     fn round_trip(name: &str, bytes: &[u8]) {
-        let p = std::env::temp_dir().join(format!("grimoire-{}-{name}.txt", std::process::id()));
+        let p = std::env::temp_dir().join(format!("codex-{}-{name}.txt", std::process::id()));
         fs::write(&p, bytes).unwrap();
         let mut d = Doc::open(0, &p).unwrap();
         d.save(false).unwrap();
@@ -722,7 +966,7 @@ mod tests {
 
     #[test]
     fn unknown_encodings_cannot_be_saved() {
-        let p = std::env::temp_dir().join(format!("grimoire-{}-ansi.txt", std::process::id()));
+        let p = std::env::temp_dir().join(format!("codex-{}-ansi.txt", std::process::id()));
         fs::write(&p, b"caf\xE9").unwrap();
         let mut d = Doc::open(0, &p).unwrap();
         d.insert("x");
@@ -733,7 +977,7 @@ mod tests {
 
     #[test]
     fn external_changes_never_clobber_unsaved_work() {
-        let p = std::env::temp_dir().join(format!("grimoire-{}-ext.txt", std::process::id()));
+        let p = std::env::temp_dir().join(format!("codex-{}-ext.txt", std::process::id()));
         fs::write(&p, "one").unwrap();
         let mut d = Doc::open(0, &p).unwrap();
         fs::write(&p, "changed").unwrap();
@@ -747,6 +991,38 @@ mod tests {
         d.save(true).unwrap();
         assert_eq!(fs::read_to_string(&p).unwrap(), "mine changed");
         fs::remove_file(p).unwrap();
+    }
+
+    #[test]
+    fn names_go_along_with_the_text() {
+        let mut d = doc("a Foo bar;\n🙂 Baz();\n");
+        let name = |line, col, len, tok| Name { line, col, len, tok };
+        d.names = vec![name(0, 2, 3, Tok::Type), name(0, 6, 3, Tok::Text), name(1, 3, 3, Tok::Func)];
+        let seen = |d: &Doc| -> Vec<(String, Tok)> {
+            (0..d.rope.len_lines()).flat_map(|l| {
+                let t = d.line_text(l);
+                d.names_in(l, &t).into_iter().map(|(r, k)| (t.chars().skip(r.start).take(r.len()).collect(), k)).collect::<Vec<_>>()
+            }).collect()
+        };
+        let want = |v: &[(&str, Tok)]| v.iter().map(|(s, t)| (s.to_string(), *t)).collect::<Vec<_>>();
+        assert_eq!(seen(&d), want(&[("Foo", Tok::Type), ("bar", Tok::Text), ("Baz", Tok::Func)]));
+        // Longer, moved to the right, and onto another line.
+        d.replace(5..5, "x");
+        d.replace(0..0, "bb ");
+        d.replace(9..10, "\n\n é ");
+        assert_eq!(seen(&d), want(&[("Foox", Tok::Type), ("bar", Tok::Text), ("Baz", Tok::Func)]), "{}", d.rope);
+        d.undo();
+        d.undo();
+        d.undo();
+        assert_eq!(seen(&d).last(), want(&[("Baz", Tok::Func)]).last());
+        // Two lines become one, and a name that goes is gone.
+        let mut d = doc("Foo\nBar Baz");
+        d.names = vec![name(0, 0, 3, Tok::Type), name(1, 0, 3, Tok::Type), name(1, 4, 3, Tok::Func)];
+        d.replace(3..8, " ");
+        assert_eq!(seen(&d), want(&[("Foo", Tok::Type), ("Baz", Tok::Func)]));
+        d.replace(3..4, "");
+        assert_eq!(d.rope.to_string(), "FooBaz");
+        assert!(seen(&d).is_empty());
     }
 
     #[test]

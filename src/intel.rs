@@ -5,13 +5,13 @@ use crate::{
     app::{App, Bottom, Msg, same},
     doc::Diag,
     files::Hit,
-    language::Helper,
+    language::{ENGINE, Reader},
     lsp::{self, Popup, Server, Want},
     plugins::Plugin,
     project,
     theme::Theme,
 };
-use eframe::egui::{self, Align2, Key, Modifiers, Pos2, RichText, Stroke, vec2};
+use eframe::egui::{self, Align2, Key, Modifiers, Pos2, RichText, vec2};
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
@@ -35,11 +35,20 @@ pub struct Intel {
     /// Text, screen position, and the document position it belongs to.
     pub hover: Option<(String, Pos2, usize)>,
     hover_at: Option<(usize, Pos2, Instant, bool)>,
+    pub asked: crate::about::Asked,
     pub diags: HashMap<PathBuf, Vec<Diag>>,
     pub rename: Option<String>,
+    /// What of Unreal mentions the one that gets another name.
+    pub renaming: Option<crate::blueprints::Mentions>,
+    pub hint: Option<crate::hints::Hint>,
+    /// What was just made: its stand-in for a name and the files that have it.
+    pub made: Option<(String, Vec<PathBuf>)>,
+    /// The action that was chosen makes something that needs a name.
+    pub extracting: bool,
+    pub actions: Option<crate::actions::Actions>,
 }
 
-fn key(p: &Path) -> PathBuf {
+pub fn key(p: &Path) -> PathBuf {
     if cfg!(windows) { p.to_string_lossy().replace('\\', "/").to_lowercase().into() } else { p.into() }
 }
 
@@ -59,7 +68,7 @@ impl App {
         self.intel.off.clear();
         self.session += 1;
         self.intel.diags.clear();
-        self.docs.iter_mut().for_each(|d| d.diags.clear());
+        self.docs.iter_mut().for_each(|d| (d.diags, d.names, d.checked) = (vec![], vec![], None));
     }
 
     /// Starts the right server for the open file, and keeps it up to date.
@@ -70,7 +79,7 @@ impl App {
         let Some(server) = plugin.server.clone() else { return };
         let wanted = match server.reader {
             // Unreal's .sln is for C++, so C# support would only waste memory there.
-            Some(Helper::DotNet) => matches!(self.project, project::Kind::DotNet { .. }),
+            Some(Reader::DotNet) => self.project.reader() == Some(Reader::DotNet),
             // A server for a kind of project is lost without one.
             _ => plugin.project.is_none() || matches!(&self.project, project::Kind::Plugin { plugin, .. } if plugin.id == kind),
         };
@@ -79,13 +88,14 @@ impl App {
         }
         if !self.intel.servers.contains_key(&kind) {
             let mut args = server.args;
-            match (server.reader, &self.project) {
-                (Some(Helper::Unreal), project::Kind::Unreal { engine: Some(engine), .. }) => {
+            // It only helps with projects of its own kind.
+            match (server.reader.filter(|r| self.project.reader() == Some(*r)), &self.project) {
+                (Some(Reader::Unreal), project) if let Some(engine) = project.fact(ENGINE) => {
                     let cache = project::cache(&root);
                     if self.index.is_empty() {
                         return;
                     }
-                    match crate::unreal::compile_database(&root, engine, &self.index, &cache) {
+                    match crate::unreal::compile_database(&root, std::path::Path::new(engine), &self.index, &cache) {
                         Ok(n) if n > 0 => args.push(format!("--compile-commands-dir={}", cache.display())),
                         other => {
                             let why = other.err().map_or("build the project once first".into(), |e| e.to_string());
@@ -95,7 +105,7 @@ impl App {
                         }
                     }
                 }
-                (Some(Helper::DotNet), project::Kind::DotNet { solution }) if solution.extension().is_some_and(|e| e != "csproj") => {
+                (Some(Reader::DotNet), project::Kind::Plugin { file: solution, .. }) if solution.extension().is_some_and(|e| e != "csproj") => {
                     args.extend(["--solution".into(), solution.file_name().unwrap_or_default().to_string_lossy().into_owned()]);
                 }
                 _ => {}
@@ -123,6 +133,7 @@ impl App {
             let server = self.intel.servers.get_mut(&kind).unwrap();
             if let Some(d) = self.docs.iter().find(|d| Some(d.id) == self.active) {
                 server.sync(d);
+                server.ask_names(d);
             }
         }
     }
@@ -134,18 +145,51 @@ impl App {
     }
 
     pub fn complete(&mut self) {
-        let Some(d) = self.doc() else { return };
+        let served = self.served();
+        let Some(d) = self.doc().filter(|d| d.readonly.is_none()) else { return };
         let (id, at) = (d.id, d.word_at(d.cursor).start);
         let cursor = d.cursor;
-        self.ask(Want::Complete { doc: id, at }, cursor, "");
+        if served {
+            return self.ask(Want::Complete { doc: id, at }, cursor, "");
+        }
+        // Without a language server, or until it is ready. Not in huge files.
+        let mut items = if d.rope.len_chars() < 1 << 20 { lsp::words(&d.rope.to_string(), at) } else { vec![] };
+        items.extend(self.snippets(at));
+        self.intel.popup = (!items.is_empty()).then(|| Popup { doc: id, start: at, items, selected: 0, born: Instant::now(), words: true });
+    }
+
+    /// Whether a language server answers about the open file.
+    fn served(&mut self) -> bool {
+        self.server().is_some_and(|s| s.ready)
+    }
+
+    /// What plugins have for a word that starts at `at`.
+    fn snippets(&self, at: usize) -> Vec<lsp::Item> {
+        let Some(d) = self.docs.iter().find(|d| Some(d.id) == self.active) else { return vec![] };
+        // A member of something is never a snippet.
+        if at > 0 && matches!(d.rope.char(at - 1), '.' | '>' | ':') {
+            return vec![];
+        }
+        self.plugins.iter().flat_map(|p| p.snippets_for(d.path.as_deref(), &self.project)).map(|s| lsp::Item::snippet(&s.key, &s.text)).collect()
     }
 
     pub fn typed(&mut self, c: char) {
         if !self.cfg.auto_complete {
             return;
         }
-        let open = self.intel.popup.is_some();
+        let (open, served) = (self.intel.popup.is_some(), self.served());
         let Some(d) = self.doc() else { return };
+        if !served {
+            // Prose has no names worth repeating, and one letter fits too much.
+            let code = d.lang != crate::syntax::Lang::Plain;
+            if code && !open && (c.is_alphanumeric() || c == '_') && d.cursor - d.word_at(d.cursor).start > 1 {
+                self.complete();
+            }
+            return;
+        }
+        if c == '(' || c == ',' {
+            return self.ask_hint();
+        }
         let two = |a: char| d.cursor >= 2 && d.rope.char(d.cursor - 2) == a;
         let member = c == '.' || (c == '>' && two('-')) || (c == ':' && two(':'));
         if member || ((c.is_alphabetic() || c == '_') && !open) {
@@ -171,10 +215,20 @@ impl App {
         match answer {
             Err((method, p)) if method == "textDocument/publishDiagnostics" => {
                 let Some(path) = p.get("uri").str().and_then(lsp::from_uri) else { return };
+                // Of the copy that is only formatted.
+                if path.starts_with(project::cache(self.root.as_deref().unwrap_or(Path::new("files")))) {
+                    return;
+                }
                 let diags = lsp::diags(&p);
                 for d in &mut self.docs {
-                    if d.path.as_deref().is_some_and(|x| same(x, &path)) {
+                    // About a text from before the last edit: the next ones will fit.
+                    let about = p.get("version").num().map(|v| v as i32).or_else(|| self.intel.servers.get(&kind)?.sent(d.id));
+                    if d.path.as_deref().is_some_and(|x| same(x, &path)) && about.is_none_or(|v| v == d.version) {
                         d.diags = diags.clone();
+                        // Its names are read by now as well.
+                        if let Some(s) = self.intel.servers.get_mut(&kind) {
+                            s.forget_names(d.id);
+                        }
                     }
                 }
                 if diags.is_empty() {
@@ -183,48 +237,78 @@ impl App {
                     self.intel.diags.insert(key(&path), diags);
                 }
             }
+            Err((method, p)) if method == "workspace/applyEdit" => self.apply_edit(p.get("edit")),
             Err(_) => {}
+            Ok((Want::Names { doc, version }, r)) => {
+                // Without any, or with a mistake, the old ones stay.
+                let names = self.intel.servers.get(&kind).map(|s| s.names(&r)).unwrap_or_default();
+                if let Some(d) = self.docs.iter_mut().find(|d| (d.id, d.version) == (doc, version) && !names.is_empty()) {
+                    d.names = names;
+                }
+            }
             Ok((want, r)) => self.answer(want, &r),
         }
     }
 
     fn answer(&mut self, want: Want, r: &crate::json::Json) {
         if let Some(msg) = r.get("message").str() {
-            if !matches!(want, Want::Hover { .. } | Want::Complete { .. }) {
+            if let Want::Actions { doc, version, show } = want {
+                return self.got_actions(doc, version, show, &crate::json::Json::Null);
+            }
+            if matches!(want, Want::Sites { .. }) {
+                return self.no_sites(msg);
+            }
+            if let Want::Place { doc, at } = want {
+                return self.got_place(doc, at, None);
+            }
+            if !matches!(want, Want::Hover { .. } | Want::Complete { .. } | Want::Symbols { .. } | Want::Hint { .. }) {
                 self.error(msg.to_owned());
             }
             return;
         }
         match want {
-            Want::Init => {}
+            Want::Init | Want::Execute | Want::Names { .. } => {}
+            Want::Symbols { query } => self.got_symbols(query, crate::search::symbols(r)),
+            Want::Actions { doc, version, show } => self.got_actions(doc, version, show, r),
+            Want::Resolve { doc, version } => self.resolved(doc, version, r),
             Want::Complete { doc, at } => {
-                let items = lsp::items(r);
+                let mut items = lsp::items(r);
+                items.extend(self.snippets(at));
                 let current = self.doc().is_some_and(|d| d.id == doc && d.word_at(d.cursor).start == at);
-                self.intel.popup = (current && !items.is_empty()).then(|| Popup { doc, start: at, items, selected: 0, born: Instant::now() });
+                self.intel.popup = (current && !items.is_empty()).then(|| Popup { doc, start: at, items, selected: 0, born: Instant::now(), words: false });
             }
-            Want::Hover { doc, at } => {
-                let text = lsp::hover_text(r);
-                if let (Some((h, pos, ..)), false) = (self.intel.hover_at, text.is_empty())
-                    && h == at
-                    && self.active == Some(doc)
-                {
-                    self.intel.hover = Some((text, pos, at));
-                }
-            }
+            Want::Hint { doc, at } => self.got_hint(doc, at, r),
+            Want::Sites { declared } => self.got_sites(declared, r),
+            Want::Format { doc, version, guess } => self.formatted(doc, version, guess, r),
+            Want::Hover { doc, at } => self.got_about(doc, at, r),
+            Want::Place { doc, at } => self.got_place(doc, at, lsp::locations(r).into_iter().next()),
             Want::Definition => match lsp::locations(r).as_slice() {
                 [] => self.say("No definition found"),
                 [(p, at), ..] => self.goto_lsp(p, *at),
             },
             Want::References => {
                 let mut cache: HashMap<PathBuf, Vec<String>> = HashMap::new();
-                let hits: Vec<Hit> = lsp::locations(r)
+                let mut places = lsp::locations(r);
+                // Unsaved code may be elsewhere than on the disk.
+                let word = places.iter().find_map(|(p, at)| {
+                    let word = |d: &crate::doc::Doc| d.rope.slice(d.word_at(d.from_lsp(*at))).to_string();
+                    self.text_of(p, word).filter(|w| !w.is_empty())
+                });
+                let files = places.iter().map(|p| p.0.clone()).collect();
+                // Unreal's own code about it says nothing new.
+                places.retain(|p| !p.0.to_string_lossy().ends_with(".generated.h") && !p.0.to_string_lossy().ends_with(".gen.cpp"));
+                let hits: Vec<Hit> = places
                     .into_iter()
                     .map(|(path, (line, col))| {
                         let lines = cache.entry(path.clone()).or_insert_with(|| String::from_utf8_lossy(&std::fs::read(&path).unwrap_or_default()).lines().map(str::to_owned).collect());
                         Hit { text: lines.get(line).map_or(String::new(), |l| l.trim().chars().take(240).collect()), path, line, col }
                     })
                     .collect();
-                self.say(format!("{} usages", hits.len()));
+                self.blueprints.shown = word.and_then(|w| self.assets_for(&w, &files, &hits));
+                self.say(match self.blueprints.shown.as_ref().filter(|m| !m.list.is_empty()) {
+                    Some(m) => format!("{} usages in code, and {}", hits.len(), crate::blueprints::count(&m.list)),
+                    None => format!("{} usages", hits.len()),
+                });
                 self.usages = hits;
                 self.bottom = Some(Bottom::Usages);
             }
@@ -236,19 +320,7 @@ impl App {
             },
             Want::Rename => {
                 let edits = lsp::workspace_edit(r);
-                let (back, mut count, mut failed) = (self.active, 0, 0);
-                for f in &edits {
-                    // Left unsaved on purpose, so a rename can be reviewed and undone.
-                    if self.open(&f.path).is_none() {
-                        failed += 1;
-                        continue;
-                    }
-                    let d = self.doc().unwrap();
-                    count += f.edits.len();
-                    let e = f.edits.iter().map(|(a, b, t)| (d.from_lsp(*a)..d.from_lsp(*b), t.clone())).collect();
-                    d.replace_many(e);
-                }
-                self.active = back;
+                let (count, failed) = self.edit_files(&edits);
                 if failed > 0 {
                     self.error(format!("{failed} files could not be opened, so the rename is incomplete. Undo it or fix those by hand."));
                 } else {
@@ -256,6 +328,26 @@ impl App {
                 }
             }
         }
+    }
+
+    /// Changes files as a server says. They are left unsaved on purpose, so it can
+    /// be reviewed and undone. Returns how many places changed and files failed.
+    pub fn edit_files(&mut self, files: &[lsp::FileEdit]) -> (usize, usize) {
+        let (back, mut count, mut failed) = (self.active, 0, 0);
+        for f in files {
+            if self.open(&f.path).is_none() {
+                failed += 1;
+                continue;
+            }
+            let d = self.doc().unwrap();
+            count += f.edits.len();
+            // Some servers write Windows' line breaks into every file.
+            let plain = !d.rope.chars().any(|c| c == '\r');
+            let e = f.edits.iter().map(|(a, b, t)| (d.from_lsp(*a)..d.from_lsp(*b), if plain { t.replace("\r\n", "\n") } else { t.clone() })).collect();
+            d.replace_many(e);
+        }
+        self.active = back;
+        (count, failed)
     }
 
     pub fn goto_lsp(&mut self, p: &Path, at: (usize, usize)) {
@@ -269,6 +361,8 @@ impl App {
 
     /// Takes the keys that drive the completion list before the editor sees them.
     pub fn popup_keys(&mut self, ctx: &egui::Context) {
+        self.about_keys(ctx);
+        self.hint_keys(ctx);
         let Some(p) = &self.intel.popup else { return };
         let Some(d) = self.docs.iter().find(|d| Some(d.id) == self.active) else { return };
         let found = p.matches(d);
@@ -282,11 +376,13 @@ impl App {
         let p = self.intel.popup.as_mut().unwrap();
         if k(Key::Escape) {
             self.intel.popup = None;
+            // egui takes the keyboard away from the code on Escape.
+            self.focus_editor = true;
         } else if k(Key::ArrowDown) {
             p.selected = (p.selected + 1) % found.len();
         } else if k(Key::ArrowUp) {
             p.selected = (p.selected + found.len() - 1) % found.len();
-        } else if k(Key::Enter) || k(Key::Tab) {
+        } else if (!p.words && k(Key::Enter)) || k(Key::Tab) {
             let item = p.items[found[p.selected.min(found.len() - 1)]].clone();
             let start = p.start;
             self.accept(start, &item);
@@ -297,6 +393,9 @@ impl App {
         self.intel.popup = None;
         self.focus_editor = true;
         if let Some(d) = self.doc() {
+            if item.snippet {
+                return crate::plugins::expand(d, start..d.cursor, &item.insert);
+            }
             let mut edits: Vec<_> = item.extra.iter().map(|(a, b, t)| (d.from_lsp(*a)..d.from_lsp(*b), t.clone())).collect();
             let shift: isize = edits.iter().filter(|(r, _)| r.end <= start).map(|(r, t)| t.chars().count() as isize - r.len() as isize).sum();
             edits.push((start..d.cursor, item.insert.clone()));
@@ -305,28 +404,17 @@ impl App {
         }
     }
 
-    /// Asks what the code under the mouse is.
-    pub fn hover_code(&mut self, at: usize) {
-        if let Some(id) = self.active.filter(|_| self.cfg.hover_info) {
-            self.ask(Want::Hover { doc: id, at }, at, "");
-        }
-    }
-
     pub fn intel_ui(&mut self, ctx: &egui::Context, t: &Theme, out: &crate::editor::Out) {
-        // Hover: a diagnostic if there is one, otherwise ask the server.
-        // Errors are always explained.
-        let info = self.cfg.hover_info;
+        self.about_ui(ctx, t, out);
+        // Under the mouse: what is wrong there, or a value while debugging.
         match (out.hover, self.intel.hover_at) {
             (Some((at, pos)), Some((old, _, since, asked))) if at == old => {
                 if !asked && since.elapsed() > Duration::from_millis(400) {
                     self.intel.hover_at = Some((at, pos, since, true));
                     let Some(d) = self.doc() else { return };
                     let found: Vec<_> = d.diags.iter().filter(|x| (d.from_lsp(x.start)..=d.from_lsp(x.end)).contains(&at)).map(|x| x.message.clone()).collect();
-                    let id = d.id;
-                    if found.is_empty() && self.hover_value(at, pos) {
-                    } else if found.is_empty() && !info {
-                    } else if found.is_empty() {
-                        self.ask(Want::Hover { doc: id, at }, at, "");
+                    if found.is_empty() {
+                        self.hover_value(at, pos);
                     } else {
                         self.intel.hover = Some((found.join("\n\n"), pos, at));
                     }
@@ -349,8 +437,8 @@ impl App {
         if out.typed.is_some() {
             self.intel.hover = None;
         }
-        let frame = t.popup_frame(Stroke::new(1.0, t.accent), egui::CornerRadius::ZERO, 6);
-        if let (Some((text, pos, _)), None) = (&self.intel.hover, &self.intel.popup) {
+        let frame = t.little_frame(8);
+        if let (Some((text, pos, _)), None, false) = (&self.intel.hover, &self.intel.popup, self.intel.asked.open()) {
             let text: String = text.lines().take(24).collect::<Vec<_>>().join("\n");
             egui::Area::new(egui::Id::unique("hover")).order(egui::Order::Tooltip).fixed_pos(*pos + vec2(8.0, 18.0)).interactable(false).show(ctx, |ui| {
                 frame.show(ui, |ui| {
@@ -359,6 +447,7 @@ impl App {
                 });
             });
         }
+        self.hint_ui(ctx, t, out.caret);
         let mut chosen = None;
         if let (Some(p), Some(caret)) = (&self.intel.popup, out.caret)
             && let Some(d) = self.docs.iter().find(|d| Some(d.id) == self.active)
@@ -399,9 +488,19 @@ impl App {
         }
     }
 
+    /// What the language servers are busy with, for the status bar.
+    pub fn intel_busy(&self) -> Vec<(String, Option<f32>)> {
+        let mut v: Vec<_> = self.intel.servers.iter().collect();
+        v.sort_by_key(|s| s.0);
+        let name = |kind: &String| self.plugin_of(kind).map_or(kind.clone(), |p| p.name.clone());
+        v.into_iter().flat_map(|(kind, s)| s.busy().into_iter().map(move |(what, part)| (format!("{}: {what}", name(kind)), part))).collect()
+    }
+
+    /// How it is with the open file. Empty while its server is busy, which
+    /// `intel_busy` tells.
     pub fn intel_status(&mut self) -> String {
         let Some(kind) = self.doc().and_then(|d| lsp::helper(d)) else { return String::new() };
-        let text = self.server().map(|s| s.status.clone()).or_else(|| self.intel.off.get(&kind).cloned()).unwrap_or_default();
+        let text = self.server().map(|s| if s.busy().is_empty() { "ready".into() } else { String::new() }).or_else(|| self.intel.off.get(&kind).cloned()).unwrap_or_default();
         let short: String = text.chars().take(40).collect();
         if short.is_empty() { short } else { format!("{}: {short}", self.plugin_of(&kind).map_or(kind, |p| p.name.to_lowercase())) }
     }
@@ -409,16 +508,22 @@ impl App {
     pub fn rename_ui(&mut self, ctx: &egui::Context, t: &Theme) {
         let Some(mut name) = self.intel.rename.take() else { return };
         let (enter, esc) = ctx.input_mut(|i| (i.consume_key(Modifiers::NONE, Key::Enter), i.consume_key(Modifiers::NONE, Key::Escape)));
-        egui::Modal::new(egui::Id::unique("rename")).frame(t.popup_frame(Stroke::new(2.0, t.accent), egui::CornerRadius::ZERO, 12)).show(ctx, |ui| {
-            ui.set_width(420.0);
+        egui::Modal::new(egui::Id::unique("rename")).frame(t.little_frame(12)).show(ctx, |ui| {
+            ui.set_width(if self.intel.renaming.is_some() { 560.0 } else { 420.0 });
             ui.label(RichText::new("Rename to").color(t.accent));
             ui.add(egui::TextEdit::singleline(&mut name).desired_width(f32::INFINITY)).request_focus();
+            if let Some(m) = &self.intel.renaming {
+                self.assets_warning(ui, t, m, "They keep the old name and break, unless you add a redirect under [CoreRedirects] in DefaultEngine.ini.");
+            }
         });
         if enter && !name.trim().is_empty() {
             let at = self.doc().map_or(0, |d| d.cursor);
-            self.ask(Want::Rename, at, name.trim());
+            if !self.name_made(name.trim()) {
+                self.ask(Want::Rename, at, name.trim());
+            }
             self.focus_editor = true;
         } else if esc {
+            self.intel.made = None;
             self.focus_editor = true;
         } else {
             self.intel.rename = Some(name);

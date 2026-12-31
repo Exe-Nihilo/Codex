@@ -1,16 +1,16 @@
-# Signs a release, so that every Grimoire out there accepts it as an update.
+# Signs a release, so that every Codex out there accepts it as an update.
 # The secret key stays on this computer.
 #
-#   .\release.ps1 <the grimoire.exe downloaded from the draft on GitHub>
+#   .\release.ps1 <the codex.exe downloaded from the draft on GitHub>
 #
 # Writes update.txt next to it, which goes into the same draft.
 param(
     [Parameter(Mandatory)][string]$Program,
-    [string]$Key = (Join-Path $env:USERPROFILE 'grimoire-update.key')
+    [string]$Key = (Join-Path $env:USERPROFILE 'app-update.key')
 )
 $ErrorActionPreference = 'Stop'
 $Program = (Resolve-Path -LiteralPath $Program).Path
-if ((Split-Path $Program -Leaf) -ne 'grimoire.exe') { throw "The file has to be called grimoire.exe, not $(Split-Path $Program -Leaf)." }
+if ((Split-Path $Program -Leaf) -ne 'codex.exe') { throw "The file has to be called codex.exe, not $(Split-Path $Program -Leaf)." }
 if (-not (Test-Path -LiteralPath $Key)) { throw "There is no key at $Key. Use -Key to say where it is." }
 
 $version = [regex]::Match([IO.File]::ReadAllText("$PSScriptRoot\Cargo.toml"), '(?m)^version = "([0-9.]+)"').Groups[1].Value

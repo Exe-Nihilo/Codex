@@ -7,10 +7,11 @@ use crate::{
     look::{self, icon_button},
     options::{Form, Options, Page, picker},
     plugins::{self, Ask, LANGUAGE, Plugin},
-    syntax::Lang,
+    syntax::{Lang, PALETTES, Palette},
     theme::Theme,
+    vcs,
 };
-use eframe::egui::{self, Align, Align2, Color32, FontId, Layout, Painter, Rect, RichText, ScrollArea, Sense, Stroke, StrokeKind, TextEdit, TextStyle, Ui, UiBuilder, pos2, text::LayoutJob, vec2};
+use eframe::egui::{self, Align, Align2, Color32, FontId, Layout, Rect, RichText, ScrollArea, Sense, Stroke, StrokeKind, TextEdit, TextStyle, Ui, UiBuilder, pos2, text::LayoutJob, vec2};
 use std::path::PathBuf;
 
 const HIGH: f32 = 74.0;
@@ -20,7 +21,7 @@ const GAP: f32 = 6.0;
 /// The plugin whose page is open.
 pub struct Open {
     id: String,
-    /// A folder may have the name of one that comes with Grimoire.
+    /// A folder may have the name of one that comes with Codex.
     built_in: bool,
     /// Whether its language server is there, looked up once.
     found: bool,
@@ -37,8 +38,29 @@ enum Press {
     Switch(bool),
 }
 
-/// Its letters in the colour of its language, or its initials.
-fn badge(p: &Painter, r: Rect, plugin: &Plugin, t: &Theme) {
+/// The picture of a plugin, if it has one that can be read.
+#[derive(Clone)]
+struct Logo(Option<egui::TextureHandle>);
+
+/// Its picture, its letters in the colour of its language, or its initials.
+fn badge(ui: &Ui, r: Rect, plugin: &Plugin, t: &Theme) {
+    let (p, ctx) = (ui.painter(), ui.ctx());
+    let key = egui::Id::unique(("logo", &plugin.id, plugin.built_in));
+    // Read once. Looking for plugins again forgets them.
+    let logo = ctx.data(|d| d.get_temp::<Logo>(key)).unwrap_or_else(|| {
+        let picture = plugin.logo().and_then(|b| eframe::icon_data::from_png_bytes(&b).ok()).filter(|i| i.width.max(i.height) <= 1024);
+        let l = Logo(picture.map(|i| {
+            let smooth = egui::TextureOptions::LINEAR.with_mipmap_mode(Some(egui::TextureFilter::Linear));
+            ctx.load_texture(format!("logo of {}", plugin.id), egui::ColorImage::from_rgba_unmultiplied([i.width as usize, i.height as usize], &i.rgba), smooth)
+        }));
+        ctx.data_mut(|d| d.insert_temp(key, l.clone()));
+        l
+    });
+    if let Some(l) = &logo.0 {
+        let size = l.resolution_vec2();
+        p.image(l.id(), Rect::from_center_size(r.center(), size * (r.width() / size.max_elem())), Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+        return;
+    }
     match plugin.languages.iter().find_map(|l| l.icon.as_ref()) {
         Some((text, color)) => {
             let c = t.ansi[*color];
@@ -108,7 +130,7 @@ fn card(ui: &mut Ui, t: &Theme, p: &Plugin, mut on: bool, picked: bool) -> Optio
     let mut press = resp.clicked().then_some(Press::Open);
     let r = r.shrink2(vec2(12.0, 10.0));
     let tile = Rect::from_center_size(pos2(r.min.x + 20.0, r.center().y), vec2(40.0, 40.0));
-    badge(ui.painter(), tile, p, t);
+    badge(ui, tile, p, t);
     let (x, right) = (tile.max.x + 12.0, r.max.x - 52.0);
     let line = |text: &str, style: TextStyle, color: Color32, width: f32, rows: usize| {
         let mut j = LayoutJob::simple(text.to_owned(), style.resolve(ui.style()), color, width);
@@ -116,7 +138,7 @@ fn card(ui: &mut Ui, t: &Theme, p: &Plugin, mut on: bool, picked: bool) -> Optio
         ui.painter().layout_job(j)
     };
     let tags = p.brings();
-    let name = line(&p.name, TextStyle::Body, t.fg, right - x - if tags.is_empty() { 0.0 } else { 80.0 }, 1);
+    let name = line(&p.name, TextStyle::Body, t.fg, right - x - if tags.is_empty() { 0.0 } else { 110.0 }, 1);
     let (about, color) = if bad { (&p.problem, t.red()) } else { (&p.about, t.muted()) };
     let about = line(about, TextStyle::Small, color, right - x, 2);
     let y = r.center().y - (name.size().y + 3.0 + about.size().y) / 2.0;
@@ -222,8 +244,8 @@ impl App {
 
     /// Those that are on first. Languages lead both parts.
     fn sections(&self, o: &Options) -> [(&'static str, Vec<Plugin>); 2] {
-        let mut all: Vec<Plugin> = o.plugins.iter().cloned().chain(plugins::ready(&o.plugins)).collect();
-        all.sort_by_key(|p| (!p.is_language(), p.name.to_lowercase()));
+        let mut all = o.plugins.clone();
+        all.sort_by_key(|p| (!p.is_language(), !p.framework, p.source.is_none(), p.name.to_lowercase()));
         let (on, off) = all.into_iter().partition(|p| is_on(o, p));
         [("Enabled", on), ("Disabled", off)]
     }
@@ -241,6 +263,7 @@ impl App {
                 self.show_in_folder(&plugins::dir());
             }
             if icon_button(ui, t, look::RERUN, "Look again, after changing a plugin", false, None).clicked() {
+                ui.data_mut(|d| d.remove_by_type::<Logo>());
                 o.plugins = plugins::all(&self.cfg.plugin_settings);
                 o.plugin = None;
                 self.load_plugins();
@@ -273,7 +296,8 @@ impl App {
         picked
     }
     fn look_into(&self, p: &Plugin) -> Open {
-        let found = p.server.as_ref().is_some_and(|s| find_program(self.cfg.programs.get(&s.name).unwrap_or(&s.run)).is_some());
+        let run = p.server.as_ref().map(|s| self.cfg.programs.get(&s.name).unwrap_or(&s.run)).or(p.source.as_ref().map(|s| &s.run));
+        let found = run.is_some_and(|r| find_program(&vcs::at_home(r).to_string_lossy()).is_some());
         Open { id: p.id.clone(), built_in: p.built_in, found }
     }
 
@@ -281,11 +305,11 @@ impl App {
     fn plugin_page(&mut self, ui: &mut Ui, f: &mut Form, o: &mut Options, p: &Plugin, act: &mut Option<Cmd>) {
         let t = f.t;
         // Its text, if it isn't a file in the folder.
-        let text = if p.built_in { plugins::BUILT_IN.iter().find(|b| b.0 == p.id) } else { plugins::EXAMPLES.iter().find(|e| e.0 == p.id && !o.plugins.iter().any(|x| x.id == p.id)) };
+        let text = plugins::BUILT_IN.iter().find(|b| p.built_in && b.0 == p.id);
         let found = o.plugin.as_ref().is_some_and(|x| x.found);
         ui.horizontal(|ui| {
             let (r, _) = ui.allocate_exact_size(vec2(56.0, 56.0), Sense::hover());
-            badge(ui.painter(), r, p, t);
+            badge(ui, r, p, t);
             ui.add_space(6.0);
             ui.vertical(|ui| {
                 ui.set_width(ui.available_width());
@@ -307,7 +331,7 @@ impl App {
                 }
                 ui.add_space(8.0);
             }
-            if let Some((_, text)) = text {
+            if let Some((_, text, _)) = text {
                 if ui.button("Look at its file").clicked() {
                     self.show_text(&format!("{} plugin.json", p.id), text, Lang::Json);
                     self.at_home = false;
@@ -338,14 +362,15 @@ impl App {
             let all: Vec<_> = p.languages.iter().map(|l| format!(".{}", l.ending)).collect();
             part(ui, t, "Files", |ui| chips(ui, t, all.iter().map(|s| s.as_str())));
         }
-        if let Some(s) = p.server.as_ref().filter(|_| !found) {
+        let missing = p.server.as_ref().map(|s| (format!("{} wasn't found, so there is no code help", s.name), &s.get)).or(p.source.as_ref().map(|s| (format!("{} wasn't found", s.run), &s.get)));
+        if let Some((what, get)) = missing.filter(|_| !found) {
             part(ui, t, "Missing", |ui| {
-                ui.label(RichText::new(format!("{} wasn't found, so there is no code help", s.name)).color(t.yellow()));
-                if !s.get.is_empty() {
+                ui.label(RichText::new(what).color(t.yellow()));
+                if !get.is_empty() {
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new(&s.get).small().monospace());
+                        ui.label(RichText::new(get).small().monospace());
                         if icon_button(ui, t, look::COPY, "Copy this command. It installs the program", false, None).clicked() {
-                            ui.ctx().copy_text(s.get.clone());
+                            ui.ctx().copy_text(get.clone());
                             o.say("Copied. Run it in a terminal");
                         }
                     });
@@ -365,7 +390,7 @@ impl App {
         if !p.commands.is_empty() {
             part(ui, t, "Commands", |ui| chips(ui, t, p.commands.iter().map(|c| c.name.as_str())));
         }
-        if !p.snippets.is_empty() {
+        if !p.snippets.is_empty() && !p.built_in {
             part(ui, t, "Snippets", |ui| chips(ui, t, p.snippets.iter().map(|c| c.key.as_str())));
         }
         let programs = p.programs();
@@ -382,7 +407,7 @@ impl App {
 
     /// What its file asks for, after what everyone with a server has.
     fn plugin_settings(&self, ui: &mut Ui, f: &mut Form, o: &mut Options, p: &Plugin) {
-        if p.server.is_none() && p.settings.is_empty() {
+        if p.languages.is_empty() && p.server.is_none() && p.settings.is_empty() {
             return;
         }
         let t = f.t;
@@ -397,6 +422,11 @@ impl App {
             f.text(ui, &s.name, "The program behind it", &mut path, &s.run, Some(&mut picker(&self.tx, &self.ctx, &s.name)));
             keep(&mut c.programs, &s.name, path, "");
         }
+        if !p.languages.is_empty() {
+            let mut v = c.code_colours.get(&p.id).filter(|n| Palette::by_name(n).is_some()).cloned().unwrap_or_else(|| p.palette.name().into());
+            f.choice(ui, "Colours of code", "Of the files below", &mut v, &PALETTES);
+            keep(&mut c.code_colours, &p.id, v, p.palette.name());
+        }
         for s in &p.settings {
             let key = format!("{}.{}", p.id, s.key);
             let mut v = c.plugin_settings.get(&key).unwrap_or(&s.usual).clone();
@@ -407,7 +437,7 @@ impl App {
                     v = on.to_string();
                 }
                 Ask::Text => f.text(ui, &s.name, &s.about, &mut v, "", None),
-                Ask::File => f.text(ui, &s.name, &s.about, &mut v, "", Some(&mut picker(&self.tx, &self.ctx, &format!("set {key}")))),
+                Ask::File => f.text(ui, &s.name, &s.about, &mut v, &s.usual, Some(&mut picker(&self.tx, &self.ctx, &format!("set {key}")))),
                 Ask::Choice(all) => f.choice(ui, &s.name, &s.about, &mut v, &all.iter().map(|a| (a.0.as_str(), a.1.as_str())).collect::<Vec<_>>()),
             }
             keep(&mut c.plugin_settings, &key, v, &s.usual);
@@ -433,15 +463,7 @@ impl Options {
     }
 
     fn switch_plugin(&mut self, p: &Plugin, on: bool) {
-        // One that isn't in the folder yet gets there first.
-        let ready = plugins::EXAMPLES.iter().find(|e| e.0 == p.id && !self.plugins.iter().any(|x| x.id == p.id));
-        if let Some((id, text)) = ready {
-            if let Err(e) = plugins::make(id, text) {
-                self.note = (e, true);
-                return;
-            }
-            self.plugins = plugins::all(&self.draft.plugin_settings);
-        }
+
         self.draft.switch_plugin(&p.id, p.built_in, on);
     }
 }

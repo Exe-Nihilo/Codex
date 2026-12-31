@@ -1,0 +1,17 @@
+{
+  "name": "Git",
+  "about": "Commits, branches and history with Git",
+  "settings": [
+    { "key": "program", "type": "file", "name": "git", "about": "The program behind it", "default": "git" }
+  ],
+  "source_control": {
+    "reader": "git",
+    "found_by": [".git"],
+    "run": "{set.program}",
+    "get": "winget install Git.Git"
+  },
+  "commands": [
+    { "name": "Who wrote this file", "run": "{set.program}", "args": ["blame", "--date=short", "--", "{file}"], "output": "tab" },
+    { "name": "History of this file", "run": "{set.program}", "args": ["log", "--follow", "--date=short", "--pretty=%h  %ad  %an  %s", "--", "{file}"], "output": "tab" }
+  ]
+}

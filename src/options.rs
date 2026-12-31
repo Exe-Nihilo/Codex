@@ -1,4 +1,4 @@
-//! The settings window. A change counts at once, in every open Grimoire.
+//! The settings window. A change counts at once, in every open Codex.
 
 use crate::{
     app::{App, Cmd, MENUS, Msg, choice_button},
@@ -31,7 +31,7 @@ impl Page {
         (Self::Look, "Appearance", look::THEME),
         (Self::Editor, "Editor", Icon::Glyph('\u{E70F}')),
 
-        (Self::Keys, "Shortcuts", Icon::Glyph('\u{E765}')),
+        (Self::Keys, "Keybinds", Icon::Glyph('\u{E765}')),
         (Self::Build, "Build and terminal", look::BUILD),
         (Self::Data, "Databases", Icon::Database),
         (Self::Plugins, "Plugins", Icon::Glyph('\u{EA86}')),
@@ -44,8 +44,10 @@ pub struct Options {
     pub query: String,
     pub draft: Config,
     pub note: (String, bool),
-    /// The command whose new shortcut is being pressed.
+    /// The command whose new keybind is being pressed.
     listening: Option<String>,
+    /// What was pressed for it, while Ctrl is still held for a second step.
+    first: Option<String>,
     database: (String, String),
     pub plugins: Vec<Plugin>,
     /// The one that is looked at.
@@ -153,6 +155,20 @@ impl Form<'_> {
         });
     }
 
+    /// A colour to pick or to write.
+    fn colour(&mut self, ui: &mut Ui, title: &str, note: &str, value: &mut String) {
+        self.row(ui, title, note, |f, ui| {
+            let c = master::Rgb::typed(value);
+            let mut rgb = c.map_or([128; 3], |c| [c.0, c.1, c.2]);
+            if crate::theme::plain(ui).color_edit_button_srgb(&mut rgb).changed() {
+                *value = master::Rgb(rgb[0], rgb[1], rgb[2]).hex();
+            }
+            let color = if c.is_some() { f.t.fg } else { f.t.red() };
+            let r = ui.add(TextEdit::singleline(value).id_salt(title).text_color(color).desired_width(90.0));
+            f.typing |= r.has_focus();
+        });
+    }
+
     fn number(&mut self, ui: &mut Ui, title: &str, note: &str, value: &mut f32, range: std::ops::RangeInclusive<f32>) {
         self.row(ui, title, note, |_, ui| {
             ui.spacing_mut().slider_width = (ui.available_width() - 70.0).clamp(40.0, 180.0);
@@ -181,7 +197,7 @@ pub fn switch(ui: &mut Ui, t: &Theme, name: &str, on: &mut bool) -> bool {
 fn caps(ui: &mut Ui, t: &Theme, text: &str, listening: bool) -> bool {
     let font = egui::TextStyle::Small.resolve(ui.style());
     let shown = if listening { "press the new keys, Esc to stop" } else if text.is_empty() { "none" } else { text };
-    let parts: Vec<&str> = if listening || text.is_empty() { vec![shown] } else { text.split('+').collect() };
+    let parts: Vec<&str> = if listening || text.is_empty() { vec![shown] } else { text.split_inclusive(", ").flat_map(|s| s.split('+')).collect() };
     let g: Vec<_> = parts.iter().map(|p| ui.painter().layout_no_wrap((*p).to_owned(), font.clone(), if listening { t.accent } else if text.is_empty() { t.faint() } else { t.fg })).collect();
     let wide: f32 = g.iter().map(|g| g.size().x + 18.0).sum();
     let (r, resp) = ui.allocate_exact_size(vec2(wide, 24.0), Sense::click());
@@ -218,7 +234,7 @@ impl App {
     pub fn open_options(&mut self, page: Page) {
         // Another window may have changed something a moment ago.
         self.reload_config();
-        self.options = Some(Options { page, query: String::new(), draft: self.cfg.clone(), note: Default::default(), listening: None, database: Default::default(), plugins: plugins::all(&self.cfg.plugin_settings), plugin: None, find: String::new(), narrow: false, done: false, themes: self.theme_root.list() });
+        self.options = Some(Options { page, query: String::new(), draft: self.cfg.clone(), note: Default::default(), listening: None, first: None, database: Default::default(), plugins: plugins::all(&self.cfg.plugin_settings), plugin: None, find: String::new(), narrow: false, done: false, themes: self.theme_root.list() });
     }
 
     /// Follows the file: other windows write it, and people do.
@@ -237,20 +253,23 @@ impl App {
         if old.font != c.font {
             crate::app::load_font(&self.ctx, c);
         }
-        if old.interface_size != c.interface_size {
+        let own = crate::theme::Own::of(c);
+        let look = own != crate::theme::Own::of(&old);
+        if look {
+            self.live.change(own);
+        }
+        if look || old.interface_size != c.interface_size {
             self.live.theme.apply(&self.ctx, c.interface_size);
         }
         let tools = |c: &Config| (c.no_help.clone(), c.programs.clone());
-        let (tools, data, builds, plugins) = (tools(&old) != tools(c), old.databases != c.databases, old.unreal_configuration != c.unreal_configuration, (&old.plugins, &old.plugin_settings) != (&c.plugins, &c.plugin_settings));
+        let (tools, data, plugins) = (tools(&old) != tools(c), old.databases != c.databases, (&old.plugins, &old.plugin_settings) != (&c.plugins, &c.plugin_settings));
         if tools {
             self.run(Cmd::RestartIntel);
         }
         if data {
             self.load_connections();
         }
-        if builds {
-            self.find_runs();
-        }
+
         if plugins {
             self.load_plugins();
         }
@@ -264,7 +283,7 @@ impl App {
         Ok(())
     }
 
-    /// The shortcut of a command now, given its usual one.
+    /// The keybind of a command now, given its usual one.
     pub fn keys_of(&self, label: &str, usual: &str) -> String {
         self.cfg.keys.get(id(label)).cloned().unwrap_or_else(|| usual.to_owned())
     }
@@ -282,18 +301,38 @@ impl App {
         let busy = self.ask.is_some() || self.naming.is_some() || self.palette_open();
         if let Some(command) = o.listening.clone() {
             let pressed = ctx.input_mut(|i| {
-                let k = i.events.iter().find_map(|e| if let Event::Key { key, pressed: true, modifiers, .. } = e { Some((*modifiers, *key)) } else { None });
+                let k = i.events.iter().find_map(|e| match e {
+                    Event::Key { key, pressed: true, modifiers, .. } if !keys::is_held(*key) => Some((*modifiers, Some(*key))),
+                    Event::MouseWheel { modifiers, .. } if command == keys::ZOOM.0 => Some((*modifiers, None)),
+                    _ => None,
+                });
                 i.events.retain(|e| !matches!(e, Event::Key { .. } | Event::Text(_) | Event::Copy | Event::Cut | Event::Paste(_)));
                 k
             });
             match pressed {
-                Some((Modifiers::NONE, Key::Escape)) => o.listening = None,
-                Some((m, k)) if keys::usable(m, k) => {
+                Some((Modifiers::NONE, Some(Key::Escape))) => (o.listening, o.first) = (None, None),
+                Some((m, None)) if let Some(keys) = keys::wheel_name(m) => {
                     o.listening = None;
-                    let keys = keys::name(m, k);
                     self.give_keys(&mut o, &command, &keys);
                 }
-                Some(_) => o.note = ("A shortcut needs Ctrl or Alt, or one of F1 to F12".into(), true),
+                Some(_) if command == keys::ZOOM.0 => o.note = ("Hold Ctrl, Alt or Shift and turn the mouse wheel".into(), true),
+                Some((m, Some(k))) if keys::usable(m, k) => {
+                    let keys = keys::name(m, k);
+                    match o.first.take() {
+                        Some(first) => {
+                            o.listening = None;
+                            self.give_keys(&mut o, &command, &format!("{first}, {keys}"));
+                        }
+                        None => o.first = Some(keys),
+                    }
+                }
+                // Let go without a second step, as almost always.
+                None if o.first.is_some() && ctx.input(|i| i.modifiers.is_none()) => {
+                    o.listening = None;
+                    let keys = o.first.take().unwrap_or_default();
+                    self.give_keys(&mut o, &command, &keys);
+                }
+                Some(_) => o.note = ("A keybind needs Ctrl or Alt, or one of F1 to F12".into(), true),
                 None => {}
             }
         }
@@ -327,6 +366,7 @@ impl App {
                         let r = look::line(ui, t, Some((i, if on { t.accent } else { t.muted() })), if side < 100.0 { "" } else { name }, "", on);
                         if (if side < 100.0 { r.on_hover_text(name) } else { r }).clicked() {
                             (o.page, o.listening, o.plugin) = (p, None, None);
+                            o.first = None;
                             o.query.clear();
                             o.note.0.clear();
                         }
@@ -416,7 +456,7 @@ impl App {
         let mut lost = None;
         for (label, usual, ..) in self.all_keys() {
             let now = o.draft.keys.get(id(&label)).cloned().unwrap_or_else(|| usual.clone());
-            if !keys.is_empty() && id(&label) != command && now == keys {
+            if id(&label) != command && keys::clash(&now, keys) {
                 o.draft.keys.insert(id(&label).to_owned(), String::new());
                 lost = Some(id(&label).to_owned());
             }
@@ -424,12 +464,13 @@ impl App {
                 if keys == usual { o.draft.keys.remove(command) } else { o.draft.keys.insert(command.to_owned(), keys.to_owned()) };
             }
         }
-        o.note = lost.map_or_else(Default::default, |l| (format!("{keys} was the shortcut of \"{l}\", which has none now"), true));
+        o.note = lost.map_or_else(Default::default, |l| (format!("{keys} was the keybind of \"{l}\", which has none now"), true));
     }
 
-    /// (command, usual keys, menu) of everything that can have a shortcut.
+    /// (command, usual keys, menu) of everything that can have a keybind.
     fn all_keys(&self) -> Vec<(String, String, String)> {
         let mut v: Vec<_> = MENUS.iter().flat_map(|(m, e)| e.iter().map(|e| (e.0.to_owned(), e.1.to_owned(), (*m).to_owned()))).collect();
+        v.push((keys::ZOOM.0.into(), keys::ZOOM.1.into(), "Mouse".into()));
         v.extend(self.plugins.iter().flat_map(|p| p.commands.iter().map(|c| (format!("{}: {}", p.name, c.name), c.keys.clone(), "Plugins".to_owned()))));
         v
     }
@@ -442,39 +483,57 @@ impl App {
         match page {
             Page::Projects => {
                 f.choice(ui, "Open another project", "Ctrl+click on a project always takes a new window", &mut c.open_in, &config::OPEN_IN);
-                f.choice(ui, "Start with", "When Grimoire is opened without a folder", &mut c.start, &config::START);
+                f.choice(ui, "Start with", "When Codex is opened without a folder", &mut c.start, &config::START);
                 f.switch(ui, "Open the files from last time", "Each project remembers its tabs", &mut c.reopen_files);
-                f.switch(ui, "Ask before stopping programs", "When you close Grimoire while something it started still runs. Otherwise they stop with it", &mut c.ask_running);
+                f.switch(ui, "Ask before stopping programs", "When you close Codex while something it started still runs. Otherwise they stop with it", &mut c.ask_running);
             }
             Page::Look => {
-                let mut theme = t.shared.name.clone();
-                let names = o.themes.clone();
-                let all: Vec<(&str, &str)> = names.iter().map(|n| (n.as_str(), n.as_str())).collect();
-                f.choice(ui, "Theme", "Of every app. Colours, glass and corners are changed in Sanctum's settings", &mut theme, &all);
-                if theme != t.shared.name {
-                    *act = Some(Cmd::Theme(theme));
+                let all: Vec<(&str, &str)> = [("", self.shared_name())].into_iter().chain(o.themes.iter().map(|n| (n.as_str(), n.as_str()))).collect();
+                f.choice(ui, "Theme", "Only of Codex. Each can be changed in Sanctum's settings", &mut c.theme, &all);
+                f.choice(ui, "Background", "What is seen behind the code", &mut c.background, &crate::theme::BACKGROUNDS);
+                if c.background != "solid" {
+                    let mut on = c.opacity.is_some();
+                    f.switch(ui, "Own opacity", "Otherwise it is as the theme says", &mut on);
+                    let mut percent = (c.opacity.unwrap_or(self.live.theme.shared.window()) * 100.0).round().clamp(20.0, 100.0);
+                    if on {
+                        f.number(ui, "Opacity", "In percent. At 100 nothing shows through", &mut percent, 20.0..=100.0);
+                    }
+                    c.opacity = on.then_some(percent / 100.0);
                 }
+                f.choice(ui, "Icon", "Of Codex, in its top bar and on the taskbar while it is open", &mut c.icon, &crate::theme::ICONS);
                 f.number(ui, "Size of code", "", &mut c.font_size, 8.0..=40.0);
                 f.number(ui, "Size of everything else", "Menus, lists and tabs", &mut c.interface_size, 8.0..=24.0);
-                f.text(ui, "Font", "A .ttf file. Empty: Cascadia Code", &mut c.font, "Cascadia Code", Some(&mut pick("font")));
+                f.choice(ui, "When tabs don't fit", "Of the open files", &mut c.tabs, &config::TABS);
+                f.number(ui, "Widest tab", "Longer names are cut off. The whole name shows under the mouse", &mut c.tab_most, 80.0..=600.0);
+                f.text(ui, "Font", "A .ttf file. Empty: JetBrains Mono", &mut c.font, "JetBrains Mono", Some(&mut pick("font")));
+                if f.query.is_empty() {
+                    f.title(ui, "Caret");
+                }
+                f.choice(ui, "Colour", "Of the caret, the line where typed text goes", &mut c.caret.colour, &crate::theme::CARETS);
+                if c.caret.colour == "custom" {
+                    f.colour(ui, "Custom colour", "Of the caret, such as #b4b4b4", &mut c.caret.custom);
+                }
+                f.switch(ui, "Flashing", "Otherwise the caret is always there", &mut c.caret.blink);
             }
             Page::Editor => {
-                f.switch(ui, "Suggest while typing", "Otherwise only with the shortcut for \"Complete\"", &mut c.auto_complete);
-                f.switch(ui, "Explain what is under the mouse", "", &mut c.hover_info);
+                f.number(ui, "Scroll speed", "Lines of code for each notch of the mouse wheel. Lists and the terminal follow", &mut c.scroll_lines, 1.0..=20.0);
+                f.switch(ui, "Suggest while typing", "Otherwise only with the keybind for \"Complete\"", &mut c.auto_complete);
+                f.switch(ui, "Explain a name when it is clicked", "How it is written, its comment and where it is from. Problems are always explained under the mouse", &mut c.hover_info);
                 f.switch(ui, "Line numbers", "", &mut c.line_numbers);
                 f.switch(ui, "Highlight the current line", "", &mut c.current_line);
                 f.switch(ui, "Indentation guides", "Thin lines that show which block a line belongs to", &mut c.indent_guides);
+                f.switch(ui, "Blueprints above code", "In headers of Unreal projects: how many Blueprints mention a class or function", &mut c.blueprint_notes);
                 let mut tab = c.tab_width as f32;
                 f.number(ui, "Width of a tab", "How wide it looks. New lines follow the style of the file", &mut tab, 1.0..=8.0);
                 c.tab_width = tab as usize;
-                f.switch(ui, "Ctrl+wheel changes the size of code", "", &mut c.wheel_zoom);
+
                 f.switch(ui, "Save when leaving the window", "Saves every changed file as soon as another program is in front", &mut c.autosave);
                 f.switch(ui, "Remove spaces at the end of lines when saving", "Except in Markdown, where they mean something", &mut c.trim_spaces);
                 f.switch(ui, "End files with a new line when saving", "", &mut c.final_newline);
             }
 
             Page::Build => {
-                f.choice(ui, "Unreal configuration", "What \"Build\" makes of an Unreal project", &mut c.unreal_configuration, &["DebugGame", "Development", "Debug", "Test", "Shipping"].map(|n| (n, n)));
+
                 f.choice(ui, "Terminal", "For new terminals", &mut c.shell, &[("powershell.exe", "Windows PowerShell"), ("pwsh.exe", "PowerShell 7"), ("cmd.exe", "Command prompt"), ("wsl.exe", "Linux (WSL)")]);
                 f.text(ui, "Terminal command", "Or any other program, with its arguments", &mut c.shell, "powershell.exe", Some(&mut pick("shell")));
                 if self.root.is_some() && f.row(ui, "Run configurations", "Of this project", |_, ui| ui.button("Edit…").clicked()) == Some(true) {
@@ -519,7 +578,7 @@ impl App {
                 if f.row(ui, concat!("Version ", env!("CARGO_PKG_VERSION")), &note, |_, ui| ui.add_enabled(does.is_some(), egui::Button::new(name)).clicked()) == Some(true) {
                     *act = does;
                 }
-                f.switch(ui, "Check for updates automatically", "Shows a banner when there is a new version. Nothing is installed before you say so", &mut c.updates);
+                f.switch(ui, "Check for updates automatically", "Shows a notice when there is a new version. Nothing is installed before you say so", &mut c.updates);
             }
         }
     }
@@ -545,11 +604,11 @@ impl App {
                 if changed && icon_button(ui, t, Icon::Glyph('\u{E7A7}'), &format!("Back to {}", if usual.is_empty() { "none" } else { &usual }), false, None).clicked() {
                     set = Some((name.clone(), usual.clone()));
                 }
-                if !now.is_empty() && crate::app::flat(ui, RichText::new("×").color(t.muted())).on_hover_text("No shortcut").clicked() {
+                if !now.is_empty() && crate::app::flat(ui, RichText::new("×").color(t.muted())).on_hover_text("No keybind").clicked() {
                     set = Some((name.clone(), String::new()));
                 }
                 if caps(ui, t, &now, o.listening.as_ref() == Some(&name)) {
-                    o.listening = Some(name.clone());
+                    (o.listening, o.first) = (Some(name.clone()), None);
                     o.note.0.clear();
                 }
             });

@@ -24,10 +24,10 @@ jobs:
     steps:
       - name: Get the code
         run: |
-          git clone --depth 1 --branch "$TAG" "https://github.com/$REPO.git" Grimoire
+          git clone --depth 1 --branch "$TAG" "https://github.com/$REPO.git" Codex
           git clone --depth 1 "https://github.com/$OWNER/common.git" common
       - name: Compare the tag with the version
-        working-directory: Grimoire
+        working-directory: Codex
         run: |
           version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1 | tr -d '\r')
           if [ "$TAG" != "v$version" ]; then
@@ -35,15 +35,15 @@ jobs:
             exit 1
           fi
       - name: Test
-        working-directory: Grimoire
+        working-directory: Codex
         run: |
           rustup update stable --no-self-update
           cargo test --locked
       - name: Build
-        working-directory: Grimoire
+        working-directory: Codex
         run: cargo build --release --locked
       - name: Draft the release
-        working-directory: Grimoire
+        working-directory: Codex
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$TAG" target/release/grimoire.exe --repo "$REPO" --verify-tag --draft --title "Grimoire ${TAG#v}" --notes "For Windows 10 and 11. Download grimoire.exe and put it in a folder of its own."
+        run: gh release create "$TAG" target/release/codex.exe --repo "$REPO" --verify-tag --draft --title "Codex ${TAG#v}" --notes "For Windows 10 and 11. Download codex.exe and put it in a folder of its own."

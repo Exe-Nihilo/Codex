@@ -124,7 +124,7 @@ mod tests {
 
     #[test]
     fn workspaces_are_understood() {
-        let dir = std::env::temp_dir().join(format!("grimoire-cargo-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("codex-cargo-{}", std::process::id()));
         for (f, t) in [
             ("Cargo.toml", "[workspace]\ndefault-members = [\"no\"]\nmembers = [\n  \"crates/*\", # all\n  \"tool\",\n]\nexclude = [\"crates/old\"]\n"),
             ("crates/app/Cargo.toml", "[package]\nname = \"my-app\" # x\n\n[dependencies]\nserde = \"1\"\n"),
@@ -147,12 +147,12 @@ mod tests {
         let kind = project::detect(&dir);
         let s = Solution::read(&kind, &dir);
         assert_eq!(s.projects.iter().skip(1).map(|p| p.0.as_str()).collect::<Vec<_>>(), ["app", "tool"]);
-        let runs = run::discover(&kind, &dir, &s, "");
+        let runs = run::discover(&kind, &dir, &s);
         assert_eq!(runs.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["Run my-app", "Run my-app optimised", "Run big", "Run big optimised", "Run extra", "Run extra optimised", "Run renamed", "Run renamed optimised", "Run demo", "All tests"]);
 
         // The plugin's tasks say what they always said.
         let file = dir.join("Cargo.toml").display().to_string();
-        let tasks: Vec<String> = kind.tasks(&dir, "").iter().map(|t| format!("{} = {} {}", t.name, t.program.display(), t.args.join(" ").replace(&file, "F"))).collect();
+        let tasks: Vec<String> = kind.tasks(&dir).iter().map(|t| format!("{} = {} {}", t.name, t.program.display(), t.args.join(" ").replace(&file, "F"))).collect();
         assert_eq!(tasks[..3], ["Build = cargo build --workspace --manifest-path F", "Run my-app = cargo run -p my-app --bin my-app --manifest-path F", "Run my-app optimised = cargo run -p my-app --bin my-app --release --manifest-path F"]);
         assert_eq!(tasks[9..], ["Run demo = cargo run -p my-app --example demo --manifest-path F", "All tests = cargo test --workspace --manifest-path F", "Check = cargo check --workspace --all-targets --manifest-path F", "Clippy = cargo clippy --workspace --all-targets --manifest-path F"]);
 
@@ -167,7 +167,7 @@ mod tests {
         // One program needs no name.
         let one = dir.join("tool");
         let kind = project::detect(&one);
-        assert_eq!(run::discover(&kind, &one, &Solution::read(&kind, &one), "").iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["Run", "Run optimised", "All tests"]);
+        assert_eq!(run::discover(&kind, &one, &Solution::read(&kind, &one)).iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["Run", "Run optimised", "All tests"]);
         fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -11,6 +11,33 @@ use std::{
 /// A line in a file, both counted from 0.
 pub type Place = (PathBuf, usize);
 
+/// A breakpoint.
+#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Point {
+    pub at: Place,
+    /// It only stops if this is true. Empty: always.
+    pub when: String,
+}
+
+/// Why a text can't be a condition, or a new value if `value`.
+pub fn unfit(text: &str, value: bool) -> Option<&'static str> {
+    let c: Vec<char> = text.chars().collect();
+    let mut quote = None;
+    for (i, now) in c.iter().enumerate() {
+        match (quote, now) {
+            (Some(_), '\\') if c.get(i + 1) == quote.as_ref() => quote = None,
+            (Some(q), now) if q == *now => quote = None,
+            (Some(_), _) => {}
+            (None, '"' | '\'') => quote = Some(*now),
+            // What follows would be a command of its own.
+            (None, ';' | '\n') => return Some("It has to be a single expression, without ;"),
+            (None, '=') if !value && c.get(i + 1) != Some(&'=') && !(i > 0 && "=!<>".contains(c[i - 1])) => return Some("Use == to compare. A single = would change the value"),
+            _ => {}
+        }
+    }
+    None
+}
+
 pub enum Start {
     /// With what comes on top of the usual environment.
     /// `keep`: it may outlive this window.
@@ -20,7 +47,7 @@ pub enum Start {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Order {
-    Breakpoints(Vec<Place>),
+    Breakpoints(Vec<Point>),
     Go,
     Over,
     Into,
@@ -30,6 +57,8 @@ pub enum Order {
     Frame(usize),
     /// Opens or closes a variable, by its place in the list.
     Expand(usize),
+    /// Gives a variable another value, by its place in the list.
+    Set(usize, String),
     /// Works out an expression, for the text under the mouse.
     Look(String),
     /// Ends the program.
@@ -52,6 +81,8 @@ pub struct Var {
     pub depth: usize,
     /// None if there is nothing inside.
     pub open: Option<bool>,
+    /// Whether it can get another value.
+    pub fixed: bool,
 }
 
 #[derive(Debug)]
@@ -64,6 +95,8 @@ pub enum News {
     Stack(Vec<Frame>),
     Vars(Vec<Var>),
     Look(String, Option<Var>),
+    /// Something asked for didn't work.
+    Note(String),
     /// The breakpoints that are in the program, and on which line really.
     Set(Vec<(Place, usize)>),
     /// With its exit code, if it wasn't let go.
@@ -78,7 +111,7 @@ pub struct Debugger {
 
 impl Debugger {
     /// `root` is the project, `natvis` files that say how to show types.
-    pub fn start(start: Start, root: PathBuf, natvis: Vec<PathBuf>, breakpoints: Vec<Place>, tell: impl Fn(News) + Send + Clone + 'static) -> Self {
+    pub fn start(start: Start, root: PathBuf, natvis: Vec<PathBuf>, breakpoints: Vec<Point>, tell: impl Fn(News) + Send + Clone + 'static) -> Self {
         let (tx, rx) = channel();
         let thread = std::thread::spawn(move || {
             if let Err(e) = imp::run(start, root, natvis, breakpoints, &rx, &tell) {
@@ -132,6 +165,9 @@ fn may_hold(image: &Path, file: &Path, root: &Path) -> bool {
     file.ancestors().skip(1).filter_map(Path::file_name).any(|d| stem.split('-').skip(1).any(|s| d.eq_ignore_ascii_case(s)))
 }
 
+/// Stands for the value of what was optimised away.
+const UNKNOWN: &str = "not available here";
+
 fn unescape(t: &str) -> String {
     t.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&amp;", "&")
 }
@@ -143,6 +179,10 @@ struct Row {
     var: Var,
     path: String,
     command: Option<String>,
+    /// How to write to it.
+    place: Option<String>,
+    /// Its place in memory came with it, so it is a field.
+    field: bool,
 }
 
 /// Reads one line of the engine's `dx`, such as
@@ -161,7 +201,8 @@ fn row(line: &str) -> Option<Row> {
     let plain = unescape(&plain);
     let mut rest = plain.trim();
     // Where it is in memory, for fields.
-    if rest.starts_with("[+0x") {
+    let field = rest.starts_with("[+0x");
+    if field {
         rest = rest.split_once("] ")?.1.trim_start();
     }
     let kind = rest.rfind("[Type: ").map_or("", |i| &rest[i..]);
@@ -172,19 +213,110 @@ fn row(line: &str) -> Option<Row> {
         return None;
     }
     // At the first line of a function, or optimised away.
-    let value = if value.contains("Value unavailable error") { "not available here" } else { value };
+    let value = if value.contains("Value unavailable error") { UNKNOWN } else { value };
     let kind = kind.strip_prefix("[Type: ").map_or("", |k| k.trim_end().strip_suffix(']').unwrap_or(k));
-    Some(Row { var: Var { name: name.into(), value: value.trim().into(), kind: kind.into(), depth: 0, open: command.is_some().then_some(false) }, path: String::new(), command })
+    Some(Row { var: Var { name: name.into(), value: value.trim().into(), kind: kind.into(), depth: 0, open: command.is_some().then_some(false), fixed: true }, path: String::new(), command, place: None, field })
+}
+
+/// What the engine worked out for `dx -r0 expression`, or why it couldn't.
+fn result(text: &str) -> Result<String, String> {
+    // It explains at length what symbols are when it doesn't know a name.
+    let text = text.lines().filter(|l| !l.starts_with("***") && !l.trim().is_empty()).collect::<Vec<_>>().join(" ");
+    if let Some((_, why)) = text.split_once("Error: ") {
+        return Err(unescape(why.trim()));
+    }
+    let text = unescape(&text);
+    let text = text.rfind("[Type: ").map_or(text.as_str(), |i| &text[..i]);
+    text.rsplit_once(" : ").map(|v| v.1.trim().to_owned()).ok_or_else(|| "It has no value".into())
+}
+
+/// Whether a value counts as true: `true`, `7`, `0x7ff0` or `Angry (1)`.
+fn holds(value: &str) -> bool {
+    let v = value.rsplit_once('(').map_or(value, |v| v.1.trim_end_matches(')'));
+    !(v == "false" || v == "0x0" || v.parse::<f64>() == Ok(0.0))
+}
+
+/// The names in an expression that may stand for constants: not members of
+/// something, functions or words of the language.
+fn free_names(e: &str) -> Vec<std::ops::Range<usize>> {
+    let (mut v, mut at, mut quote) = (vec![], 0, None);
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    while let Some(c) = e[at..].chars().next() {
+        if quote.is_some() || c == '"' || c == '\'' {
+            quote = if quote == Some(c) { None } else { quote.or(Some(c)) };
+        } else if word(c) {
+            let mut end = at + e[at..].find(|c| !word(c)).unwrap_or(e.len() - at);
+            while let Some(rest) = e[end..].strip_prefix("::").filter(|r| r.starts_with(word)) {
+                end += 2 + rest.find(|c| !word(c)).unwrap_or(rest.len());
+            }
+            let before = e[..at].trim_end();
+            if !c.is_ascii_digit() && !before.ends_with('.') && !before.ends_with("->") && !e[end..].trim_start().starts_with('(') && !["this", "true", "false"].contains(&&e[at..end]) {
+                v.push(at..end);
+            }
+            at = end;
+            continue;
+        }
+        at += c.len_utf8();
+    }
+    v
+}
+
+/// What a command lists, and what goes between it and one of its parts.
+fn whole(command: &str, kind: &str) -> Option<(String, &'static str)> {
+    let w = &command[command.find('(')?..];
+    Some(match w {
+        _ if w.starts_with("(*") => (w.to_owned(), "."),
+        // One that is referred to is listed as a pointer.
+        _ if kind.ends_with('&') => (format!("(*{w})"), "."),
+        _ => (w.to_owned(), "->"),
+    })
+}
+
+/// Lists what an array of Unreal holds, for when the engine can't: it doesn't
+/// understand all that Unreal's own description of them says.
+fn elements(command: &str, var: &Var) -> Option<String> {
+    let inner = var.kind.strip_prefix("TArray<").filter(|k| k.contains("DefaultAllocator"))?;
+    let mut depth = 0;
+    let end = inner.find(|c| {
+        depth += (c == '<') as i32 - (c == '>') as i32;
+        c == ',' && depth == 0
+    })?;
+    let n: usize = var.value.split_once("Num=")?.1.split(|c: char| !c.is_ascii_digit()).next()?.parse().ok()?;
+    let (whole, link) = whole(command, &var.kind)?;
+    (n > 0).then(|| format!("dx -r1 (({} *){whole}{link}AllocatorInstance.Data),{}", &inner[..end], n.min(100)))
+}
+
+/// How to write to a variable inside of another one, which is of type `kind`
+/// and listed by `command`.
+fn place_in(command: &str, kind: &str, r: &Row) -> Option<String> {
+    let (whole, link) = whole(command, kind)?;
+    let name = &r.var.name;
+    if r.field {
+        return Some(format!("{whole}{link}{name}"));
+    }
+    let n = name.strip_prefix('[')?.strip_suffix(']')?.parse::<usize>().ok()?;
+    // The engine only shows what these hold, so it has to be told where that is.
+    if kind.starts_with("TArray<") {
+        return Some(format!("(({} *){whole}{link}AllocatorInstance.Data)[{n}]", r.var.kind));
+    }
+    if kind.starts_with("std::vector<") {
+        return Some(format!("{whole}{link}_Mypair._Myval2._Myfirst[{n}]"));
+    }
+    Some(format!("{whole}[{n}]"))
 }
 
 /// The indented lines. The first is about the whole itself.
-fn rows(text: &str, depth: usize, within: &str) -> Vec<Row> {
+fn rows(text: &str, depth: usize, within: &str, place: impl Fn(&Row) -> Option<String>) -> Vec<Row> {
     text.lines()
         .filter(|l| l.starts_with("    "))
         .filter_map(row)
         .map(|mut r| {
             r.var.depth = depth;
             r.path = format!("{within}\n{}", r.var.name);
+            // Something with parts has no value of its own.
+            let plain = (r.var.open.is_none() || r.var.kind.ends_with('*')) && !r.var.value.is_empty() && r.var.value != UNKNOWN;
+            r.place = place(&r).filter(|_| plain);
+            r.var.fixed = r.place.is_none();
             r
         })
         .collect()
@@ -270,7 +402,8 @@ mod imp {
     #[derive(Clone, PartialEq)]
     enum Why {
         Step,
-        Breakpoint,
+        /// The numbers of all that are at this place.
+        Breakpoint(Vec<u32>),
         /// The program has a breakpoint in its own code, or we interrupted it.
         Int3(u64),
         Exception(String),
@@ -346,9 +479,17 @@ mod imp {
         unsafe { *mask = 0x1 | 0x2 | 0x10 | 0x20 | 0x40 };
         0
     }
-    extern "system" fn on_breakpoint(p: P, _: P) -> i32 {
-        // SAFETY: see `seen`.
-        unsafe { *seen(p).why.borrow_mut() = Why::Breakpoint };
+    extern "system" fn on_breakpoint(p: P, b: P) -> i32 {
+        // SAFETY: see `seen`; the engine passes one of its breakpoints.
+        unsafe {
+            let mut id = 0u32;
+            com!(b, 3, &mut id => *mut u32);
+            let mut why = seen(p).why.borrow_mut();
+            match &mut *why {
+                Why::Breakpoint(v) => v.push(id),
+                _ => *why = Why::Breakpoint(vec![id]),
+            }
+        }
         BREAK
     }
     extern "system" fn on_exception(p: P, record: *const u64, first: u32) -> i32 {
@@ -418,6 +559,10 @@ mod imp {
         0
     }
 
+    fn when(points: &[Point]) -> HashMap<Place, String> {
+        points.iter().filter(|p| !p.when.trim().is_empty()).map(|p| (p.at.clone(), p.when.trim().to_owned())).collect()
+    }
+
     struct Engine<'a> {
         client: P,
         control: P,
@@ -427,6 +572,14 @@ mod imp {
         /// Breakpoint -> number in the engine and real line.
         set: HashMap<Place, Vec<(u32, usize)>>,
         told: Vec<(Place, usize)>,
+        /// The conditions of those that have one.
+        when: HashMap<Place, String>,
+        /// Conditions with the constants in them worked out.
+        ready: HashMap<String, String>,
+        /// The thread and the frame a step began in.
+        step: Option<(u32, u64)>,
+        /// The frame whose variables are listed.
+        shown: usize,
         /// Folders where symbols are looked for.
         beside: Vec<PathBuf>,
         /// Names of open variables with those around them, so that they stay
@@ -546,7 +699,9 @@ mod imp {
             self.tell_set();
         }
 
-        fn change(&mut self, want: Vec<Place>) {
+        fn change(&mut self, want: Vec<Point>) {
+            self.when = when(&want);
+            let want: Vec<Place> = want.into_iter().map(|p| p.at).collect();
             for (_, ids) in self.set.extract_if(|p, _| !want.contains(p)) {
                 for (id, _) in ids {
                     let mut b = null_mut();
@@ -606,8 +761,9 @@ mod imp {
         }
 
         fn frame(&mut self, n: usize) {
+            self.shown = n;
             unsafe { com!(self.symbols, 100, n as u32 => u32) };
-            self.rows = [r"dx -r1 @$curframe.Parameters", r"dx -r1 @$curframe.LocalVariables"].iter().flat_map(|c| rows(&self.execute(c), 0, "")).collect();
+            self.rows = [r"dx -r1 @$curframe.Parameters", r"dx -r1 @$curframe.LocalVariables"].iter().flat_map(|c| rows(&self.execute(c), 0, "", |r| Some(r.var.name.clone()))).collect();
             self.rows.sort_by_key(|r| r.var.name != "this");
             // Opens what was open before.
             let mut i = 0;
@@ -625,8 +781,14 @@ mod imp {
         }
 
         fn unfold(&mut self, i: usize) {
-            let Row { var, path, command: Some(c) } = &self.rows[i] else { return };
-            let inner = rows(&self.execute(c), var.depth + 1, path);
+            let Row { var, path, command: Some(c), .. } = &self.rows[i] else { return };
+            let list = |command: &str| rows(&self.execute(command), var.depth + 1, path, |r| place_in(c, &var.kind, r));
+            let mut inner = list(c);
+            if !inner.iter().any(|r| r.var.name == "[0]")
+                && let Some(more) = elements(c, var)
+            {
+                inner.extend(list(&more));
+            }
             self.rows[i].var.open = Some(true);
             self.rows.splice(i + 1..i + 1, inner);
         }
@@ -651,6 +813,80 @@ mod imp {
             let plain = e.chars().all(|c| c.is_alphanumeric() || "_.:->[]*& ".contains(c));
             let found = plain.then(|| self.execute(&format!("dx -r0 {e}"))).and_then(|t| row(t.lines().next()?)).map(|r| r.var).filter(|v| v.name == e);
             (self.seen.tell)(News::Look(e, found));
+        }
+
+        fn work_out(&self, e: &str) -> Result<String, String> {
+            result(&self.execute(&format!("dx -r0 {e}")))
+        }
+
+        /// Whether one of these breakpoints has no condition or one that is true.
+        fn stops(&mut self, ids: &[u32]) -> Result<bool, String> {
+            for id in ids {
+                let Some((place, _)) = self.set.iter().find(|s| s.1.iter().any(|x| x.0 == *id)) else { return Ok(true) };
+                let Some(when) = self.when.get(place) else { return Ok(true) };
+                if let Some(why) = unfit(when, false) {
+                    return Err(why.into());
+                }
+                let e = match self.ready.get(when) {
+                    Some(e) => e.clone(),
+                    None => {
+                        let e = self.constants(when);
+                        self.ready.insert(when.clone(), e.clone());
+                        e
+                    }
+                };
+                if holds(&self.work_out(&format!("({e})"))?) {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+
+        /// Puts numbers in place of names such as `EMood::Angry`. Finding those
+        /// takes so long that a program which often comes by would crawl.
+        fn constants(&self, e: &str) -> String {
+            let mut out = e.to_owned();
+            for r in free_names(e).into_iter().rev() {
+                let name = &e[r.clone()];
+                if name == "nullptr" || name == "NULL" {
+                    out.replace_range(r, "0");
+                } else if let Ok(v) = self.work_out(name)
+                    && let Some((own, n)) = v.strip_suffix(')').and_then(|v| v.rsplit_once(" ("))
+                    // A variable of that type shows the name of its value instead.
+                    && own.rsplit("::").next() == name.rsplit("::").next()
+                    && n.parse::<i64>().is_ok()
+                {
+                    out.replace_range(r, n);
+                }
+            }
+            out
+        }
+
+        fn give(&mut self, i: usize, text: &str) {
+            let Some((place, kind)) = self.rows.get(i).and_then(|r| Some((r.place.clone()?, r.var.kind.clone()))) else { return };
+            let text = match text.trim() {
+                "nullptr" | "NULL" => "0",
+                t => t,
+            };
+            let mut done = match unfit(text, true) {
+                Some(why) => Err(why.to_owned()),
+                None => self.work_out(&format!("{place} = {text}")),
+            };
+            // The name of a value alone is enough for an enum.
+            if done.is_err() && text.starts_with(|c: char| c.is_alphabetic()) && text.chars().all(|c| c.is_alphanumeric() || c == '_') {
+                done = self.work_out(&format!("{place} = {kind}::{text}")).or(done);
+            }
+            if let Err(why) = done {
+                (self.seen.tell)(News::Note(format!("Can't change it: {why}")));
+            }
+            self.frame(self.shown);
+        }
+
+        /// The thread and the frame it stands in.
+        fn standing(&self) -> (u32, u64) {
+            let (mut f, mut n) = ([[0u64; 16]; 1], 0u32);
+            unsafe { com!(self.control, 31, 0 => u64, 0 => u64, 0 => u64, f.as_mut_ptr() => *mut [u64; 16], 1 => u32, &mut n => *mut u32) };
+            (self.thread(), f[0][2])
         }
 
         /// Shows where it stands.
@@ -707,7 +943,7 @@ mod imp {
         c.spawn().map_err(|e| format!("Can't run {}: {e}", program.display()))
     }
 
-    pub fn run(start: Start, root: PathBuf, natvis: Vec<PathBuf>, breakpoints: Vec<Place>, orders: &Receiver<Order>, tell: &(impl Fn(News) + Send + Clone + 'static)) -> Result<(), String> {
+    pub fn run(start: Start, root: PathBuf, natvis: Vec<PathBuf>, breakpoints: Vec<Point>, orders: &Receiver<Order>, tell: &(impl Fn(News) + Send + Clone + 'static)) -> Result<(), String> {
         let bad = |what: &str, code: i32| format!("{what} (0x{code:08x})");
         let t = tell.clone();
         let seen = Seen {
@@ -715,7 +951,7 @@ mod imp {
             modules: RefCell::default(),
             fresh: RefCell::default(),
             exit: Cell::new(None),
-            wanted: RefCell::new(breakpoints),
+            wanted: RefCell::new(breakpoints.iter().map(|p| p.at.clone()).collect()),
             root,
             engine: natvis.iter().find_map(|n| owner(n, "Extras")),
             tell: Box::new(t),
@@ -746,7 +982,7 @@ mod imp {
             }
             com!(client, 80, (&raw const events).cast_mut().cast() => P);
             com!(client, 74, (&raw const output).cast_mut().cast() => P);
-            let mut e = Engine { client, control, symbols, objects, seen: &seen, set: HashMap::new(), told: vec![], beside: vec![], open: HashSet::new(), rows: vec![] };
+            let mut e = Engine { client, control, symbols, objects, seen: &seen, set: HashMap::new(), told: vec![], when: when(&breakpoints), ready: HashMap::new(), step: None, shown: 0, beside: vec![], open: HashSet::new(), rows: vec![] };
             // Read lines, load symbols late, and not all of them to find a name
             // that doesn't exist. No windows that ask, any case.
             com!(symbols, 4, 0x10 | 0x4 | 0x200 | 0x100 | 0x2 | 0x1 => u32);
@@ -771,7 +1007,7 @@ mod imp {
                 }
                 return Err(bad("Can't debug that program", r));
             }
-            // Whether it goes on if Grimoire crashes.
+            // Whether it goes on if Codex crashes.
             if !matches!(start, Start::Run { keep: false, .. }) {
                 com!(client, 16, 1 => u32);
             }
@@ -809,7 +1045,7 @@ mod imp {
                     unsafe { com!(self.client, 47) };
                     waiting.extend(orders.try_iter());
                     pause |= waiting.contains(&Order::Pause);
-                    if !waiting.is_empty() && !asked {
+                    if (pause || !waiting.is_empty()) && !asked {
                         asked = true;
                         unsafe { DebugBreakProcess(process as P) };
                     }
@@ -830,7 +1066,7 @@ mod imp {
                     // Lists with links, which say how to get at what is inside.
                     unsafe { com!(self.control, 54, 0x40000 => u32) };
                     for n in &natvis {
-                        self.execute(&format!(".nvload \"{}\"", n.display()));
+                        self.execute(&format!(".nvload \"{}\"", n.display().to_string().replace('/', "\\")));
                     }
                     if attached {
                         self.place_new();
@@ -838,7 +1074,10 @@ mod imp {
                         continue;
                     }
                 }
-                let why = self.seen.why.replace(Why::Step);
+                let mut why = self.seen.why.replace(Why::Step);
+                // It may stop so often that there is never time to wait.
+                waiting.extend(orders.try_iter());
+                pause |= waiting.contains(&Order::Pause);
                 if !self.seen.fresh.borrow().is_empty() {
                     self.place_new();
                 }
@@ -881,6 +1120,21 @@ mod imp {
                     self.go(GO);
                     continue;
                 }
+                let mut unclear = None;
+                if let Why::Breakpoint(ids) = &why {
+                    match self.stops(ids) {
+                        Ok(true) => {}
+                        Ok(false) if pause => why = Why::Int3(0),
+                        // A step that ends on one is still a step.
+                        Ok(false) if self.step.is_some_and(|(thread, frame)| (self.standing().0 == thread) && (into || self.standing().1 >= frame)) => why = Why::Step,
+                        Ok(false) => {
+                            // Like `g`, but goes on with a step.
+                            self.execute("gc");
+                            continue;
+                        }
+                        Err(e) => unclear = Some(e),
+                    }
+                }
                 if into && why == Why::Step {
                     // Went into something without source: out again, and on to
                     // the next call or line.
@@ -894,16 +1148,21 @@ mod imp {
                         continue;
                     }
                 }
+                let ours = ours || why == Why::Int3(0);
                 (into, out, pause) = (false, false, false);
+                self.step = None;
                 self.paused(match why {
                     Why::Exception(e) => e,
-                    Why::Breakpoint => "Breakpoint".into(),
+                    Why::Breakpoint(_) => unclear.map_or("Breakpoint".into(), |e| format!("The condition of this breakpoint can't be checked: {e}")),
                     Why::Int3(_) if !ours => "The program stopped itself (a failed check or ensure)".into(),
                     Why::Int3(_) => "Paused".into(),
                     _ => "Step".into(),
                 });
                 loop {
                     let Ok(o) = orders.recv() else { return self.end(false) };
+                    if matches!(o, Order::Over | Order::Into | Order::Out) {
+                        self.step = Some(self.standing());
+                    }
                     match o {
                         Order::Go => break self.tell_running(how),
                         Order::Over => break self.tell_running(4),
@@ -925,6 +1184,7 @@ mod imp {
                         }
                         Order::Frame(n) => self.frame(n),
                         Order::Expand(i) => self.expand(i),
+                        Order::Set(i, text) => self.give(i, &text),
                         Order::Look(e) => self.look(e),
                         Order::Pause => {}
                     }
@@ -960,7 +1220,7 @@ mod imp {
 #[cfg(not(windows))]
 mod imp {
     use super::*;
-    pub fn run(_: Start, _: PathBuf, _: Vec<PathBuf>, _: Vec<Place>, _: &std::sync::mpsc::Receiver<Order>, _: &(impl Fn(News) + Send + Clone + 'static)) -> Result<(), String> {
+    pub fn run(_: Start, _: PathBuf, _: Vec<PathBuf>, _: Vec<Point>, _: &std::sync::mpsc::Receiver<Order>, _: &(impl Fn(News) + Send + Clone + 'static)) -> Result<(), String> {
         Err("the debugger only works on Windows so far".into())
     }
 }
@@ -977,13 +1237,53 @@ mod tests {
     fn the_engines_lists_are_understood() {
         let r = row(r#"    [+0x008] <link cmd="dx -r1 ((a!Pt *)0x7d&gt;f8)"><altlink name="Grid" cmd="dx -g x"/>next</link>             : 0x7df6b6f878 [Type: Pt *]"#).unwrap();
         assert_eq!(r.command.as_deref(), Some("dx -r1 ((a!Pt *)0x7d>f8)"));
-        assert_eq!(r.var, Var { name: "next".into(), value: "0x7df6b6f878".into(), kind: "Pt *".into(), depth: 0, open: Some(false) });
+        assert_eq!(r.var, Var { name: "next".into(), value: "0x7df6b6f878".into(), kind: "Pt *".into(), depth: 0, open: Some(false), fixed: true });
         let r = row("    [2]              : 6 [Type: int]").unwrap();
         assert_eq!((r.var.name.as_str(), r.var.value.as_str(), r.var.open), ("[2]", "6", None));
         assert_eq!(row("    name             [Type: wchar_t [1035]]").unwrap().var.kind, "wchar_t [1035]");
         let r = row("p                [Type: std::vector&lt;int&gt;]").unwrap();
         assert_eq!((r.var.name.as_str(), r.var.value.as_str(), r.var.kind.as_str()), ("p", "", "std::vector<int>"));
-        assert_eq!(rows("list : { size=0x1 }\n    [0] : 4 [Type: int]\n\n", 2, "a")[0].path, "a\n[0]");
+        assert_eq!(rows("list : { size=0x1 }\n    [0] : 4 [Type: int]\n\n", 2, "a", |_| None)[0].path, "a\n[0]");
+    }
+
+    #[test]
+    fn answers_of_the_engine_are_true_or_not() {
+        let said = |t: &str| result(t).map(|v| holds(&v));
+        assert_eq!(said("(n == 0 &amp;&amp; a.b &gt; 3) : true\n"), Ok(true));
+        assert_eq!(said("***\n***  much text  ***\na.mood == EMood::Calm : false\n"), Ok(false));
+        assert_eq!(said("(n)              : 0 [Type: int]\n"), Ok(false));
+        assert_eq!(said("(p)  : 0x7ff6 [Type: Actor *]\n"), Ok(true));
+        assert_eq!([said("(f) : 0.000000 [Type: float]"), said("(m) : Calm (0) [Type: EMood]"), said("(m) : Angry (1) [Type: EMood]")], [Ok(false), Ok(false), Ok(true)]);
+        assert_eq!(result("Error: -&gt; is for pointers\n"), Err("-> is for pointers".into()));
+    }
+
+    #[test]
+    fn conditions_only_ask() {
+        assert_eq!(["a == 1", "a <= 1 && b != 2", "s == \"x;=\"", "a >= 1"].map(|c| unfit(c, false)), [None; 4]);
+        assert!(unfit("a = 1", false).is_some() && unfit("a = 1", true).is_none());
+        assert!(unfit("a == 1; q", false).is_some() && unfit("1; q", true).is_some());
+    }
+
+    #[test]
+    fn names_that_may_be_constants_are_found() {
+        let e = "Mood == EMood::Angry && A.Mode != MOVE_Walking && P->X && Get(3) && s == \"no me\" && this";
+        assert_eq!(free_names(e).into_iter().map(|r| &e[r]).collect::<Vec<_>>(), ["Mood", "EMood::Angry", "A", "MOVE_Walking", "P", "s"]);
+    }
+
+    #[test]
+    fn parts_are_written_to_through_what_they_are_in() {
+        let part = |command: &str, kind: &str, line: &str| place_in(command, kind, &row(line).unwrap());
+        let field = "    [+0x004] speed            : 1.500000 [Type: float]";
+        assert_eq!(part("dx -r1 (*((g!Actor *)0x10))", "Actor", field).as_deref(), Some("(*((g!Actor *)0x10)).speed"));
+        assert_eq!(part("dx -r1 ((g!Actor *)0x10)", "Actor *", field).as_deref(), Some("((g!Actor *)0x10)->speed"));
+        let second = "    [1]              : 2 [Type: int]";
+        assert_eq!(part("dx -r1 (*((g!int (*)[3])0x10))", "int [3]", second).as_deref(), Some("(*((g!int (*)[3])0x10))[1]"));
+        assert_eq!(part("dx -r1 ((g!TArray<int,A> *)0x10)", "TArray<int,A> &", second).as_deref(), Some("((int *)(*((g!TArray<int,A> *)0x10)).AllocatorInstance.Data)[1]"));
+        // What is worked out from others isn't anywhere.
+        assert_eq!(part("dx -r1 (*((g!V *)0x10))", "V", "    [capacity]       : 0x3 [Type: size_t]"), None);
+        let list = Var { kind: "TArray<TPair<int,float>,TSizedDefaultAllocator<32> >".into(), value: "Num=250, Max=300".into(), ..Default::default() };
+        assert_eq!(elements("dx -r1 (*((g!T *)0x10))", &list).as_deref(), Some("dx -r1 ((TPair<int,float> *)(*((g!T *)0x10)).AllocatorInstance.Data),100"));
+        assert_eq!(elements("dx -r1 (*((g!T *)0x10))", &Var { value: "Empty".into(), ..list }), None);
     }
 
     #[test]
@@ -1005,11 +1305,31 @@ mod tests {
         sum
     }
 
+    /// Goes on only if someone changes `wait` meanwhile.
+    #[inline(never)]
+    fn count(until: i32) -> i32 {
+        let mut sum = 0;
+        for n in 0..until {
+            let mut wait = n * 2;
+            sum += std::hint::black_box(&mut wait).abs() - n; // each time
+        }
+        sum
+    }
+
+    /// Not a test: what the one below debugs.
+    #[test]
+    #[ignore = "only runs under the debugger"]
+    fn counted() {
+        if std::env::var_os("CODEX_DEBUGGED").is_some() {
+            std::process::exit(if count(300) == 299 * 150 + 1000 { 9 } else { 1 });
+        }
+    }
+
     /// Not a test: what the one below debugs.
     #[test]
     #[ignore = "only runs under the debugger"]
     fn debugged() {
-        if std::env::var_os("GRIMOIRE_DEBUGGED").is_some() {
+        if std::env::var_os("CODEX_DEBUGGED").is_some() {
             assert_eq!(add(40, &[1, 2]), 42);
             std::process::exit(7);
         }
@@ -1041,7 +1361,7 @@ mod tests {
         let line = include_str!("debug.rs").lines().position(|l| l.ends_with("// the breakpoint")).unwrap();
         let (tx, rx) = channel();
         let args = ["--exact", "debug::tests::debugged", "--ignored", "--nocapture"].map(String::from).to_vec();
-        let start = Start::Run { program: std::env::current_exe().unwrap(), args, dir: root.clone(), env: vec![("GRIMOIRE_DEBUGGED".into(), "1".into())], keep: false };
+        let start = Start::Run { program: std::env::current_exe().unwrap(), args, dir: root.clone(), env: vec![("CODEX_DEBUGGED".into(), "1".into())], keep: false };
         // It may arrive at any time.
         let said = Arc::new(Mutex::new(String::new()));
         let heard = said.clone();
@@ -1051,7 +1371,7 @@ mod tests {
             }
             let _ = tx.send(n);
         };
-        let d = Debugger::start(start, root, vec![], vec![(file.clone(), line)], tell);
+        let d = Debugger::start(start, root, vec![], vec![Point { at: (file.clone(), line), when: String::new() }], tell);
         let why = until(&rx, |n| if let News::Paused { why, .. } = n { Some(why) } else { None });
         assert_eq!(why, "Breakpoint");
         let stack = until(&rx, |n| if let News::Stack(s) = n { Some(s) } else { None });
@@ -1070,6 +1390,39 @@ mod tests {
         assert!(said.contains("sum 42"), "{said}");
     }
 
+    #[test]
+    fn a_condition_picks_the_moment_and_values_can_change() {
+        let _alone = alone();
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let line = include_str!("debug.rs").lines().position(|l| l.ends_with("// each time")).unwrap();
+        let (tx, rx) = channel();
+        let args = ["--exact", "debug::tests::counted", "--ignored", "--nocapture"].map(String::from).to_vec();
+        let start = Start::Run { program: std::env::current_exe().unwrap(), args, dir: root.clone(), env: vec![("CODEX_DEBUGGED".into(), "1".into())], keep: false };
+        let point = |when: &str| Point { at: (root.join("src/debug.rs"), line), when: when.into() };
+        let d = Debugger::start(start, root.clone(), vec![], vec![point("n == 200 && wait > 5")], move |n| {
+            let _ = tx.send(n);
+        });
+        let vars = || until(&rx, |n| if let News::Vars(v) = n { Some(v) } else { None });
+        let value = |v: &[Var], n: &str| v.iter().find(|v| v.name == n).map(|v| v.value.clone());
+        let v = vars();
+        assert_eq!((value(&v, "n").as_deref(), value(&v, "wait").as_deref()), (Some("200"), Some("400")));
+        // Something that isn't a value changes nothing.
+        let at = v.iter().position(|v| v.name == "wait").unwrap();
+        d.order(Order::Set(at, "nonsense".into()));
+        assert!(until(&rx, |n| if let News::Note(t) = n { Some(t) } else { None }).contains("nonsense"));
+        assert_eq!(value(&vars(), "wait").as_deref(), Some("400"));
+        d.order(Order::Set(at, "1400".into()));
+        assert_eq!(value(&vars(), "wait").as_deref(), Some("1400"));
+        // One that can't be checked stops, and says why.
+        d.order(Order::Breakpoints(vec![point("missing == 1")]));
+        d.order(Order::Go);
+        assert!(until(&rx, |n| if let News::Paused { why, .. } = n { Some(why) } else { None }).contains("missing"));
+        assert_eq!(value(&vars(), "n").as_deref(), Some("201"));
+        d.order(Order::Breakpoints(vec![point("n < 0")]));
+        d.order(Order::Go);
+        assert_eq!(until(&rx, |n| if let News::Ended(c) = n { Some(c) } else { None }), Some(9));
+    }
+
     /// The stops while it starts are not ones to show.
     #[test]
     fn a_program_without_breakpoints_runs_through() {
@@ -1077,7 +1430,7 @@ mod tests {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         let (tx, rx) = channel();
         let args = ["--exact", "debug::tests::debugged", "--ignored", "--nocapture"].map(String::from).to_vec();
-        let start = Start::Run { program: std::env::current_exe().unwrap(), args, dir: root.clone(), env: vec![("GRIMOIRE_DEBUGGED".into(), "1".into())], keep: false };
+        let start = Start::Run { program: std::env::current_exe().unwrap(), args, dir: root.clone(), env: vec![("CODEX_DEBUGGED".into(), "1".into())], keep: false };
         let _d = Debugger::start(start, root, vec![], vec![], move |n| {
             let _ = tx.send(n);
         });

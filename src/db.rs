@@ -505,7 +505,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn sqlite_works() {
-        let p = std::env::temp_dir().join(format!("grimoire-{}.db", std::process::id()));
+        let p = std::env::temp_dir().join(format!("codex-{}.db", std::process::id()));
         let _ = std::fs::remove_file(&p);
         let c = connection("t", &p.to_string_lossy(), Path::new(""));
         assert!(c.query("select 1").is_err(), "must not create missing files");

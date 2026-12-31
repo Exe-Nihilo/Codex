@@ -37,6 +37,16 @@ mod imp {
     #[link(name = "shell32")]
     unsafe extern "system" {
         fn SHFileOperationW(op: *mut SHFILEOPSTRUCTW) -> i32;
+        fn SHAppBarMessage(message: u32, bar: *mut APPBARDATA) -> usize;
+    }
+    #[repr(C)]
+    struct APPBARDATA {
+        size: u32,
+        window: HANDLE,
+        message: u32,
+        edge: u32,
+        place: RECT,
+        value: isize,
     }
 
     /// Entry `n` of a COM object's table.
@@ -255,6 +265,9 @@ mod imp {
     #[link(name = "user32")]
     unsafe extern "system" {
         fn IsZoomed(window: HANDLE) -> BOOL;
+        fn IsIconic(window: HANDLE) -> BOOL;
+        fn IsWindowVisible(window: HANDLE) -> BOOL;
+        fn FindWindowExW(parent: HANDLE, after: HANDLE, class: *const u16, title: *const u16) -> HANDLE;
         fn GetPropW(window: HANDLE, name: *const u16) -> HANDLE;
         fn GetWindowLongPtrW(window: HANDLE, what: i32) -> isize;
         fn SetWindowLongPtrW(window: HANDLE, what: i32, value: isize) -> isize;
@@ -424,7 +437,7 @@ mod imp {
     }
 
     /// The window's own procedure, kept with the window.
-    const BEFORE: &str = "GrimoireBefore";
+    const BEFORE: &str = "CodexBefore";
 
     /// The header we draw ourselves, in pixels: its height, then from and to of
     /// the empty part, which moves the window, and of the maximise button.
@@ -509,13 +522,45 @@ mod imp {
         }
     }
 
-    /// Where a maximised window goes, and its screen. Windows pushes one that
-    /// covers the whole screen back over the edges, so that leaves a line free.
+    /// Whether Windows' taskbar slides in when the mouse is at the edge. Sanctum
+    /// sets it to that as well, but then hides it.
+    fn taskbar_slides() -> bool {
+        let mut d = APPBARDATA { size: size_of::<APPBARDATA>() as u32, window: null_mut(), message: 0, edge: 0, place: RECT::default(), value: 0 };
+        let class = wide("Shell_TrayWnd".as_ref());
+        // SAFETY: plain queries with live arguments. 4 = how the taskbar is set.
+        unsafe {
+            let mut bar = null_mut();
+            SHAppBarMessage(4, &mut d) & 1 != 0
+                && loop {
+                    bar = FindWindowExW(null_mut(), bar, class.as_ptr(), null());
+                    if bar.is_null() || IsWindowVisible(bar) != 0 {
+                        break !bar.is_null();
+                    }
+                }
+        }
+    }
+
+    /// Windows pushes a maximised window with a title bar over the edges when it
+    /// covers the whole screen. The thin border is a part of the title bar, so
+    /// without it the window stays where it is. 0x800000 = that border.
+    fn border(window: HANDLE, on: bool) {
+        // SAFETY: own window. -16 = style.
+        unsafe {
+            let old = GetWindowLongPtrW(window, -16);
+            let new = if on { old | 0x80_0000 } else { old & !0x80_0000 };
+            if new != old {
+                SetWindowLongPtrW(window, -16, new);
+            }
+        }
+    }
+
+    /// Where a maximised window goes, and its screen. A line stays free for a
+    /// taskbar that slides in there.
     fn room(monitor: HANDLE) -> Option<(RECT, RECT)> {
         let mut m = MONITORINFO { size: size_of::<MONITORINFO>() as u32, area: RECT::default(), work: RECT::default(), flags: 0 };
         // SAFETY: fills in one struct.
         let ok = unsafe { GetMonitorInfoW(monitor, &mut m) } != 0;
-        m.work.b -= (m.work == m.area) as i32;
+        m.work.b -= (m.work == m.area && taskbar_slides()) as i32;
         ok.then_some((m.work, m.area))
     }
 
@@ -543,6 +588,7 @@ mod imp {
                 }
                 // Moves while maximised, to another screen for example.
                 0x46 if IsZoomed(window) != 0 => {
+                    border(window, false);
                     let result = call();
                     let p = &mut *(l as *mut WINDOWPOS);
                     let r = RECT { l: p.x, t: p.y, r: p.x + p.w, b: p.y + p.h };
@@ -551,6 +597,10 @@ mod imp {
                         (p.x, p.y, p.w, p.h) = (k.l, k.t, k.r - k.l, k.b - k.t);
                     }
                     result
+                }
+                0x46 if IsIconic(window) == 0 => {
+                    border(window, true);
+                    call()
                 }
                 // How much of it is frame: nothing on top, and nothing at all
                 // when maximised.
@@ -654,6 +704,88 @@ mod imp {
         }
     }
 
+    extern "system" fn find(window: HANDLE, to: isize) -> BOOL {
+        // SAFETY: `to` is a live local of `main_window`. As in `fit`.
+        unsafe {
+            let ours = GetWindowLongPtrW(window, -16) & 0x40000 != 0;
+            if ours {
+                *(to as *mut HANDLE) = window;
+            }
+            !ours as BOOL
+        }
+    }
+
+    fn main_window() -> Option<HANDLE> {
+        let mut w: HANDLE = null_mut();
+        // SAFETY: only visits windows of this thread, while `w` is alive.
+        unsafe { EnumThreadWindows(GetCurrentThreadId(), find, &raw mut w as isize) };
+        (!w.is_null()).then_some(w)
+    }
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn GetSystemMetrics(what: i32) -> i32;
+        fn CreateIconFromResourceEx(bits: *const u8, len: u32, icon: BOOL, version: u32, w: i32, h: i32, flags: u32) -> HANDLE;
+        fn DestroyIcon(icon: HANDLE) -> BOOL;
+    }
+
+    /// Gives the window its icon, drawn for the sizes that Windows asks for.
+    /// False if there is no window yet.
+    pub fn icon(p: &crate::icon::Palette) -> bool {
+        let Some(window) = main_window() else { return false };
+        // The small one of the title and the large one of the taskbar.
+        for (which, metric) in [(0, 49), (1, 11)] {
+            // SAFETY: own window. The picture is only read during the call. The
+            // icon from before was made here too, and nothing else has it.
+            unsafe {
+                let size = GetSystemMetrics(metric).clamp(16, 256);
+                let bits = crate::icon::picture(p, size as usize);
+                let new = CreateIconFromResourceEx(bits.as_ptr(), bits.len() as u32, 1, 0x30000, size, size, 0);
+                if !new.is_null() {
+                    let old = SendMessageW(window, 0x80, which, new as isize) as HANDLE;
+                    if !old.is_null() {
+                        DestroyIcon(old);
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    /// Where the window is on the screen, in pixels. For one that is maximised,
+    /// where it goes when it no longer is.
+    pub fn place() -> Option<crate::updates::Place> {
+        let window = main_window()?;
+        let (mut r, mut own) = (RECT::default(), [44, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        // SAFETY: own window and live locals.
+        unsafe {
+            let (zoomed, small) = (IsZoomed(window) != 0, IsIconic(window) != 0);
+            if !zoomed && !small {
+                // Also right for one that is snapped to a side.
+                return (GetWindowRect(window, &mut r) != 0).then_some(crate::updates::Place { sides: [r.l, r.t, r.r, r.b], maximised: false });
+            }
+            if GetWindowPlacement(window, &mut own) == 0 {
+                return None;
+            }
+            // It counts from where the taskbar leaves room.
+            let (dx, dy) = room(MonitorFromWindow(window, 2)).map_or((0, 0), |(k, a)| (k.l - a.l, k.t - a.t));
+            // 2 = was maximised before it was minimised.
+            Some(crate::updates::Place { sides: [own[7] + dx, own[8] + dy, own[9] + dx, own[10] + dy], maximised: zoomed || own[1] & 2 != 0 })
+        }
+    }
+
+    /// Puts the window there, unless no screen shows that place.
+    pub fn put(p: &crate::updates::Place) {
+        let [l, t, r, b] = p.sides;
+        let Some(window) = main_window() else { return };
+        // SAFETY: own window. 0x14 = same order, without taking the focus.
+        unsafe {
+            if !MonitorFromRect(&RECT { l, t, r, b }, 0).is_null() {
+                SetWindowPos(window, null_mut(), l, t, r - l, b - t, 0x14);
+            }
+        }
+    }
+
     /// Tells the Sanctum shell not to give this window a border colour.
     extern "system" fn own_edge(window: HANDLE, on: isize) -> BOOL {
         let name = wide("SanctumOwnEdge".as_ref());
@@ -706,6 +838,13 @@ mod imp {
     pub fn title_bar(_: [u8; 3], _: [u8; 3], _: [u8; 3], _: bool) {}
     pub fn blur(_: master::Blur) {}
     pub fn own_header() {}
+    pub fn icon(_: &crate::icon::Palette) -> bool {
+        true
+    }
+    pub fn place() -> Option<crate::updates::Place> {
+        None
+    }
+    pub fn put(_: &crate::updates::Place) {}
     pub fn may_move(_: bool) {}
     pub fn header(_: [f32; 5]) {}
     pub fn on_maximise() -> bool {
@@ -722,7 +861,7 @@ mod tests {
 
     #[test]
     fn deleted_files_go_away() {
-        let dir = std::env::temp_dir().join(format!("grimoire bin {}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("codex bin {}", std::process::id()));
         std::fs::create_dir_all(dir.join("in")).unwrap();
         std::fs::write(dir.join("in/a.txt"), "x").unwrap();
         assert!(recycle(&dir) && !dir.exists());

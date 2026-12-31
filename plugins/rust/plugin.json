@@ -12,7 +12,8 @@
   "server": {
     "name": "rust-analyzer",
     "run": "rust-analyzer",
-    "options": { "cargo": { "targetDir": true }, "check": { "command": "{set.check}" } },
+    "options": { "cargo": { "targetDir": true }, "check": { "command": "{set.check}" },
+      "workspace": { "symbol": { "search": { "kind": "all_symbols" } } } },
     "get": "rustup component add rust-analyzer"
   },
   "project": {
@@ -21,11 +22,11 @@
     "show": ["src/bin"],
     "tasks": [
       { "name": "Build", "run": "cargo", "args": ["build", "--workspace", "--manifest-path", "{file}"] },
-      { "name": "Run {program}", "each": "program", "run_menu": true, "run": "cargo",
+      { "name": "Run {program}", "each": "program", "target": "{program}", "start_as": "Normal", "run_menu": true, "run": "cargo",
         "args": ["run", "-p", "{package}", "--bin", "{program}", "--manifest-path", "{file}"] },
-      { "name": "Run {program} optimised", "each": "program", "run_menu": true, "run": "cargo",
+      { "name": "Run {program} optimised", "target": "{program}", "start_as": "Optimised", "each": "program", "run_menu": true, "run": "cargo",
         "args": ["run", "-p", "{package}", "--bin", "{program}", "--release", "--manifest-path", "{file}"] },
-      { "name": "Run {program}", "each": "example", "run_menu": true, "run": "cargo",
+      { "name": "Run {program}", "each": "example", "target": "{program}", "start_as": "Example", "run_menu": true, "run": "cargo",
         "args": ["run", "-p", "{package}", "--example", "{program}", "--manifest-path", "{file}"] },
       { "name": "All tests", "run_menu": true, "run": "cargo", "args": ["test", "--workspace", "--manifest-path", "{file}"] },
       { "name": "Check", "run": "cargo", "args": ["check", "--workspace", "--all-targets", "--manifest-path", "{file}"] },

@@ -186,7 +186,7 @@ impl Solution {
     pub fn read(kind: &Kind, root: &Path) -> Self {
         let stem = |p: &Path| p.file_stem().unwrap_or_default().to_string_lossy().into_owned();
         let (name, items) = match kind {
-            Kind::DotNet { solution } => {
+            Kind::Plugin { file: solution, .. } if kind.reader() == Some(Reader::DotNet) => {
                 let text = fs::read_to_string(solution).unwrap_or_default();
                 let items = match solution.extension().and_then(|e| e.to_str()) {
                     Some("sln") => sln(&text, root),
@@ -195,7 +195,8 @@ impl Solution {
                 };
                 (stem(solution), items)
             }
-            Kind::Unreal { uproject, name, .. } => {
+            Kind::Plugin { file: uproject, .. } if kind.reader() == Some(Reader::Unreal) => {
+                let name = stem(uproject);
                 // Plugins may sit in folders of their own.
                 let dirs = |d: &Path| files::children(d).into_iter().filter(|c| c.1).map(|c| c.0).collect::<Vec<_>>();
                 let mut plugins = vec![];
@@ -214,9 +215,9 @@ impl Solution {
                 if !plugins.is_empty() {
                     v.push(Item::Group("Plugins".into(), plugins));
                 }
-                (name.clone(), v)
+                (name, v)
             }
-            Kind::Plugin { plugin, file } => {
+            Kind::Plugin { plugin, file, .. } => {
                 let mut v = vec![Item::Project(stem(root), file.clone())];
                 // Parts of the project, and other projects beside it.
                 let mut more = vec![];
@@ -273,8 +274,8 @@ impl Solution {
     fn project(&self, file: &Path, depth: usize, open: &HashSet<PathBuf>, list: &mut dyn FnMut(&Path) -> Vec<(PathBuf, bool)>, out: &mut Vec<Row>) {
         let Some(dir) = file.parent() else { return };
         let ext = file.extension().unwrap_or_default().to_string_lossy().to_lowercase();
-        let plugin = crate::language::project_file(file);
-        if matches!(ext.as_str(), "csproj" | "fsproj") || plugin.as_ref().and_then(|p| p.project.as_ref()?.reader) == Some(Reader::Cargo) {
+        let reader = crate::language::project_file(file).and_then(|p| Some(p.project.as_ref()?.reader));
+        if matches!(ext.as_str(), "csproj" | "fsproj") || reader == Some(Some(Reader::Cargo)) {
             let key = file.join(":dependencies");
             let on = open.contains(&key);
             out.push(Row { key: key.clone(), name: "Dependencies".into(), hint: String::new(), what: What::Dependencies, depth, open: Some(on) });
@@ -286,10 +287,11 @@ impl Solution {
         }
         let others: HashSet<&Path> = self.projects.iter().filter(|p| p.1 != file).filter_map(|p| p.1.parent()).filter(|p| *p != dir).collect();
         // Packages of a workspace have rows of their own, and folders that hold
-        // nothing else need none.
+        // nothing else need none. A solution says itself what to show.
+        let tidy = reader.is_some_and(|r| !matches!(r, Some(Reader::DotNet | Reader::Unreal)));
         let list: &mut dyn FnMut(&Path) -> Vec<(PathBuf, bool)> = &mut |d: &Path| {
             let mut v = list(d);
-            if plugin.is_some() {
+            if tidy {
                 v.retain(|(p, dir)| !dir || !others.contains(p.as_path()) && !(others.iter().any(|o| o.starts_with(p)) && list(p).iter().all(|c| others.contains(c.0.as_path()))));
             }
             v
@@ -481,7 +483,7 @@ EndGlobal"#;
 
     #[test]
     fn a_file_can_be_revealed() {
-        let dir = std::env::temp_dir().join(format!("grimoire-sln-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("codex-sln-{}", std::process::id()));
         for d in ["Web/Pages", "libs/Lib"] {
             fs::create_dir_all(dir.join(d)).unwrap();
         }

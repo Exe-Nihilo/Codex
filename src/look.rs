@@ -15,6 +15,7 @@ pub enum Icon {
     Database,
     Stop,
     Play,
+    Hammer,
     Target,
     Dot,
     StepOver,
@@ -25,8 +26,9 @@ pub enum Icon {
 pub const MENU: Icon = Icon::Glyph('\u{E700}');
 pub const BACK: Icon = Icon::Glyph('\u{E72B}');
 pub const FORWARD: Icon = Icon::Glyph('\u{E72A}');
+pub const BLUEPRINT: Icon = Icon::Glyph('\u{E943}');
 pub const FOLDER: Icon = Icon::Glyph('\u{E8B7}');
-pub const BUILD: Icon = Icon::Glyph('\u{E90F}');
+pub const BUILD: Icon = Icon::Hammer;
 pub const BUG: Icon = Icon::Glyph('\u{EBE8}');
 pub const PAUSE: Icon = Icon::Glyph('\u{E769}');
 pub const RERUN: Icon = Icon::Glyph('\u{E72C}');
@@ -49,6 +51,7 @@ pub const TARGET: Icon = Icon::Target;
 pub const COLLAPSE: Icon = Icon::Glyph('\u{E70E}');
 pub const HOME: Icon = Icon::Glyph('\u{E80F}');
 pub const THEME: Icon = Icon::Glyph('\u{E790}');
+pub const UP: Icon = Icon::Glyph('\u{E70E}');
 pub const DOWN: Icon = Icon::Glyph('\u{E70D}');
 pub const RIGHT: Icon = Icon::Glyph('\u{E76C}');
 pub const PACKAGE: Icon = Icon::Glyph('\u{E7B8}');
@@ -109,6 +112,12 @@ pub fn icon(p: &Painter, at: Pos2, size: f32, color: Color32, icon: Icon) {
             p.line_segment([to(0.0, -7.0), to(0.0, 2.0)], line);
             p.add(Shape::line(vec![to(-3.5, tip - 3.5 * way), to(0.0, tip), to(3.5, tip - 3.5 * way)], line));
         }
+        // Drawn upright, then leaned to the right. The head is thinner at one end.
+        Icon::Hammer => {
+            let lean = |v: &[(f32, f32)]| v.iter().map(|(x, y)| to((x - y) * 0.707 + 0.6, (x + y) * 0.707 - 0.6)).collect::<Vec<_>>();
+            p.add(Shape::closed_line(lean(&[(-5.0, -5.6), (1.6, -5.6), (5.4, -3.4), (5.4, -2.2), (1.6, -1.8), (-5.0, -1.8)]), line));
+            p.add(Shape::line(lean(&[(-1.6, -1.8), (-1.6, 8.6), (1.0, 8.6), (1.0, -1.8)]), line));
+        }
         Icon::Play => {
             p.add(Shape::closed_line(vec![to(-4.0, -5.5), to(5.5, 0.0), to(-4.0, 5.5)], line));
         }
@@ -130,10 +139,16 @@ pub fn icon_button(ui: &mut Ui, t: &Theme, i: Icon, tip: &str, on: bool, color: 
 
 /// An icon, a text and an arrow: opens a list.
 pub fn drop(ui: &mut Ui, t: &Theme, i: Option<(Icon, Color32)>, text: &str) -> Response {
+    drop_within(ui, t, i, text, f32::INFINITY)
+}
+
+/// The same, no wider than `most`: a longer text ends in "…".
+pub fn drop_within(ui: &mut Ui, t: &Theme, i: Option<(Icon, Color32)>, text: &str, most: f32) -> Response {
     let font = egui::TextStyle::Body.resolve(ui.style());
-    let short: String = if text.chars().count() > 34 { text.chars().take(33).chain(['…']).collect() } else { text.to_owned() };
-    let g = ui.painter().layout_no_wrap(short, font, t.fg);
     let lead = if i.is_some() { 24.0 } else { 8.0 };
+    let mut job = egui::text::LayoutJob::simple_singleline(short(text, 34), font, t.fg);
+    job.wrap = egui::text::TextWrapping::truncate_at_width((most - lead - 24.0).max(0.0));
+    let g = ui.painter().layout_job(job);
     let (r, resp) = ui.allocate_exact_size(vec2(lead + g.size().x + 24.0, 26.0), Sense::click());
     if resp.hovered() || egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&resp)) {
         ui.painter().rect_filled(r, t.small_radius(), t.hover());
@@ -147,18 +162,166 @@ pub fn drop(ui: &mut Ui, t: &Theme, i: Option<(Icon, Color32)>, text: &str) -> R
     resp
 }
 
+/// What is at the right end of a tab.
+#[derive(Clone, Copy, PartialEq)]
+pub enum End {
+    Nothing,
+    Close,
+    /// A dot for changes that aren't saved. Under the mouse it's the cross.
+    Changed,
+}
+
+pub struct Tab<'a> {
+    /// Its own, so nothing jumps when a tab before it closes.
+    pub id: egui::Id,
+    pub text: &'a str,
+    pub on: bool,
+    pub end: End,
+    /// Something small in front of the name.
+    pub lead: Option<&'a dyn Fn(&Painter, Pos2)>,
+}
+
+pub const TAB_HEIGHT: f32 = 30.0;
+const TAB_GAP: f32 = 2.0;
+/// The room before the first tab, so its foot has a line to stand on.
+const TAB_START: f32 = 6.0;
+
+impl Tab<'_> {
+    /// The room before and after the name.
+    fn around(&self) -> (f32, f32) {
+        (if self.lead.is_some() { 32.0 } else { 14.0 }, if self.end == End::Nothing { 14.0 } else { 30.0 })
+    }
+
+    /// How wide it is with its whole name, but not wider than `most`.
+    pub fn width(&self, ui: &Ui, most: f32) -> f32 {
+        let (a, b) = self.around();
+        let g = ui.painter().layout_no_wrap(self.text.to_owned(), egui::TextStyle::Body.resolve(ui.style()), Color32::PLACEHOLDER);
+        (a + g.size().x.ceil() + 1.0 + b).min(most)
+    }
+
+    /// Draws it. True if it should close: by its cross or a click with the middle
+    /// button.
+    pub fn show(&self, ui: &mut Ui, t: &Theme, r: Rect) -> (Response, bool) {
+        let (id, on) = (self.id, self.on);
+        let (before, after) = self.around();
+        let mut job = egui::text::LayoutJob::simple_singleline(self.text.to_owned(), egui::TextStyle::Body.resolve(ui.style()), Color32::PLACEHOLDER);
+        job.wrap = egui::text::TextWrapping::truncate_at_width((r.width() - before - after).max(1.0));
+        let g = ui.painter().layout_job(job);
+        let resp = ui.interact(r, id, Sense::click());
+        if self.end != End::Nothing {
+            crate::glide::take_middle(&resp);
+        }
+        let over = ui.rect_contains_pointer(r);
+        let front = ui.ctx().animate_bool_with_time(id.with("on"), on, 0.16);
+        let lit = ui.ctx().animate_bool_with_time(id.with("over"), over, 0.12);
+        let color = t.tab(ui.painter(), r, front, lit);
+        let mid = r.center().y + 1.0;
+        if let Some(lead) = self.lead {
+            let mut p = ui.painter().clone();
+            p.multiply_opacity(0.65 + 0.35 * front.max(lit));
+            lead(&p, pos2(r.min.x + 18.0, mid));
+        }
+        ui.painter().galley(pos2(r.min.x + before, mid - g.size().y / 2.0), g, color);
+        let mut close = false;
+        if self.end != End::Nothing {
+            let x = Rect::from_center_size(pos2(r.max.x - 16.0, mid), vec2(18.0, 18.0));
+            let cross = ui.interact(x, id.with("x"), Sense::click());
+            if cross.hovered() {
+                ui.painter().rect_filled(x, t.small_radius(), t.hover());
+            }
+            if self.end == End::Changed && !over {
+                ui.painter().circle_filled(x.center(), 3.5, t.accent3);
+            } else if on || over {
+                icon(ui.painter(), x.center(), 8.0, if cross.hovered() { t.fg } else { t.muted() }, CLOSE);
+            }
+            close = cross.clicked() || resp.middle_clicked();
+        }
+        resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Tab, true, on, self.text));
+        (resp, close)
+    }
+}
+
+/// Where tabs of these widths are when they stand next to each other from `at`.
+pub fn tab_places(at: Pos2, widths: impl IntoIterator<Item = f32>) -> Vec<Rect> {
+    let mut x = at.x + TAB_START;
+    widths
+        .into_iter()
+        .map(|w| {
+            let r = Rect::from_min_size(pos2(x, at.y), vec2(w, TAB_HEIGHT));
+            x += w + TAB_GAP;
+            r
+        })
+        .collect()
+}
+
+/// How much room all of them take.
+pub fn tabs_width(widths: &[f32]) -> f32 {
+    TAB_START * 2.0 + widths.iter().map(|w| w + TAB_GAP).sum::<f32>()
+}
+
+/// The tabs that fit in a row, in their order. The one in front always does: it
+/// takes the last place if its own is too far.
+pub fn tabs_that_fit(widths: &[f32], room: f32, front: Option<usize>) -> Vec<usize> {
+    let mut left = room - TAB_START * 2.0;
+    let mut v = vec![];
+    for (n, w) in widths.iter().enumerate() {
+        left -= w + TAB_GAP;
+        if left < 0.0 {
+            left += w + TAB_GAP;
+            break;
+        }
+        v.push(n);
+    }
+    if let Some(f) = front.filter(|f| !v.contains(f)) {
+        while left < widths[f] + TAB_GAP && let Some(n) = v.pop() {
+            left += widths[n] + TAB_GAP;
+        }
+        v.push(f);
+    }
+    v
+}
+
+/// The tabs in as many rows as it takes.
+pub fn tab_rows(widths: &[f32], room: f32) -> Vec<Vec<usize>> {
+    let (mut rows, mut left) = (vec![vec![]], room - TAB_START * 2.0);
+    for (n, w) in widths.iter().enumerate() {
+        if left < w + TAB_GAP && !rows[rows.len() - 1].is_empty() {
+            rows.push(vec![]);
+            left = room - TAB_START * 2.0;
+        }
+        left -= w + TAB_GAP;
+        rows.last_mut().unwrap().push(n);
+    }
+    rows
+}
+
+/// A few views of the same thing as tabs, on a line as wide as the panel.
+/// Returns the one clicked.
+pub fn views(ui: &mut Ui, t: &Theme, id: &str, names: &[&str], now: usize) -> Option<usize> {
+    let wide = ui.max_rect().x_range();
+    let tabs: Vec<Tab> = names.iter().enumerate().map(|(n, text)| Tab { id: egui::Id::unique(("view", id, n)), text, on: n == now, end: End::Nothing, lead: None }).collect();
+    let widths: Vec<f32> = tabs.iter().map(|v| v.width(ui, f32::INFINITY)).collect();
+    let (_, area) = ui.allocate_space(vec2(tabs_width(&widths), TAB_HEIGHT));
+    let places = tab_places(area.min, widths);
+    let mut clicked = None;
+    for n in (0..tabs.len()).filter(|n| *n != now).chain([now]) {
+        if tabs[n].show(ui, t, places[n]).0.clicked() {
+            clicked = Some(n);
+        }
+    }
+    t.tab_line(ui.painter(), wide, area.max.y, places.get(now).copied());
+    clicked
+}
+
 /// Letters that stand for a kind of file, and their colour in the theme.
 fn letters(path: &Path) -> Option<(String, usize)> {
     let name = path.file_name().unwrap_or_default().to_string_lossy().to_lowercase();
     let (text, color) = match name.rsplit('.').next().unwrap_or("") {
 
-        "razor" | "cshtml" => ("@", 5),
-        "csproj" | "fsproj" | "sln" | "slnx" => ("C#", 5),
-
         "css" | "scss" => ("#", 4),
         "js" => ("JS", 3),
         "ts" => ("TS", 4),
-        "json" | "uproject" | "uplugin" => ("{}", 3),
+        "json" => ("{}", 3),
         "sql" | "sqlproj" => ("SQ", 6),
 
         "md" => ("M", 4),
@@ -200,6 +363,11 @@ pub fn head(ui: &mut Ui, t: &Theme, text: &str) {
     ui.label(RichText::new(text).small().color(t.accent2));
 }
 
+/// Text of at most `most` letters.
+pub fn short(text: &str, most: usize) -> String {
+    if text.chars().count() > most { text.chars().take(most - 1).chain(['…']).collect() } else { text.to_owned() }
+}
+
 /// One line of a list that fills the width, with an icon in front.
 pub fn line(ui: &mut Ui, t: &Theme, i: Option<(Icon, Color32)>, text: &str, hint: &str, on: bool) -> Response {
     let font = egui::TextStyle::Body.resolve(ui.style());
@@ -210,9 +378,37 @@ pub fn line(ui: &mut Ui, t: &Theme, i: Option<(Icon, Color32)>, text: &str, hint
     if let Some((i, c)) = i {
         icon(ui.painter(), r.left_center() + vec2(14.0, 0.0), 13.0, c, i);
     }
-    let p = ui.painter_at(r);
-    p.text(r.left_center() + vec2(28.0, 0.0), Align2::LEFT_CENTER, text, font.clone(), t.fg);
-    p.text(r.right_center() - vec2(8.0, 0.0), Align2::RIGHT_CENTER, hint, font, t.muted());
+    let h = ui.painter_at(r).text(r.right_center() - vec2(8.0, 0.0), Align2::RIGHT_CENTER, hint, font.clone(), t.muted());
+    // A long name ends before the hint.
+    let room = if hint.is_empty() { r } else { r.with_max_x(h.min.x - 6.0) };
+    ui.painter_at(room).text(r.left_center() + vec2(28.0, 0.0), Align2::LEFT_CENTER, text, font, t.fg);
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, text));
     resp
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_tab_in_front_is_always_in_the_row() {
+        let w = [100.0; 6];
+        assert_eq!(tabs_that_fit(&w, 1000.0, Some(5)), [0, 1, 2, 3, 4, 5]);
+        assert_eq!(tabs_that_fit(&w, 330.0, Some(1)), [0, 1, 2]);
+        assert_eq!(tabs_that_fit(&w, 330.0, Some(5)), [0, 1, 5]);
+        // A wide one pushes out as many as it takes, and stays when alone.
+        assert_eq!(tabs_that_fit(&[100.0, 100.0, 100.0, 210.0], 330.0, Some(3)), [0, 3]);
+        assert_eq!(tabs_that_fit(&w, 50.0, Some(2)), [2]);
+        assert_eq!(tabs_that_fit(&[], 50.0, None), [0usize; 0]);
+        for n in 0..6 {
+            assert!(tabs_width(&tabs_that_fit(&w, 330.0, Some(n)).iter().map(|n| w[*n]).collect::<Vec<_>>()) <= 330.0);
+        }
+    }
+
+    #[test]
+    fn rows_hold_every_tab_once() {
+        let w = [100.0, 100.0, 100.0, 250.0, 100.0, 900.0, 50.0];
+        assert_eq!(tab_rows(&w, 330.0), [vec![0, 1, 2], vec![3], vec![4], vec![5], vec![6]]);
+        assert_eq!(tab_rows(&w[..3], 1000.0), [vec![0, 1, 2]]);
+    }
 }

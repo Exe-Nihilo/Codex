@@ -1,13 +1,14 @@
 //! Turns the shared master theme into egui colours and styles.
 //! The file format and loading live in the shared `theme` library.
 
+use crate::icon::{self, Palette};
 use eframe::{
     egui::{self, Color32, CornerRadius, FontFamily, FontId, Frame, Margin, Pos2, Rect, Shape, Stroke, TextStyle, vec2},
     epaint::PathStroke,
 };
 pub use master::Store;
 use master::Rgb;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Theme {
@@ -20,7 +21,34 @@ pub struct Theme {
     pub cursor: Color32,
     pub selection: Color32,
     pub ansi: [Color32; 16],
+    pub caret: Caret,
     pub shared: master::Theme,
+}
+
+/// How wide the line is where typed text goes, and how long it is seen or not
+/// while it blinks, in seconds.
+pub const CARET: f32 = 1.0;
+pub const BLINK: f32 = 0.53;
+
+/// The line where typed text goes.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Caret {
+    /// One of `CARETS`.
+    pub colour: String,
+    /// The one for "custom", such as "#b4b4b4".
+    pub custom: String,
+    pub blink: bool,
+}
+
+pub const CARETS: [(&str, &str); 5] = [("gray", "Gray"), ("primary", "Primary of the theme"), ("secondary", "Secondary of the theme"), ("tertiary", "Tertiary of the theme"), ("custom", "Custom")];
+
+/// The colours that Codex's icon can have.
+pub const ICONS: [(&str, &str); 3] = [("leather", "Leather"), ("purple", "Purple"), ("theme", "Colours of the theme")];
+
+impl Default for Caret {
+    fn default() -> Self {
+        Self { colour: CARETS[0].0.into(), custom: "#b4b4b4".into(), blink: true }
+    }
 }
 
 /// A colour and how strongly it covers.
@@ -97,6 +125,7 @@ impl From<master::Theme> for Theme {
             cursor: c32(s.cursor),
             selection: c32(s.selection),
             ansi: s.ansi.map(c32),
+            caret: Caret::default(),
             shared: s,
         }
     }
@@ -106,6 +135,34 @@ impl Theme {
     pub fn is_light(&self) -> bool {
         self.shared.is_light()
     }
+    /// The colours of Codex's icon, by one of `ICONS`.
+    pub fn icon(&self, which: &str) -> Palette {
+        match which {
+            "purple" => icon::PURPLE,
+            "theme" => {
+                let c = |c: Color32| [c.r(), c.g(), c.b()].map(f32::from);
+                let (bg, fg, accent) = (c(self.bg), c(self.fg), c(self.accent));
+                let sum = |c: icon::Rgb| c.iter().sum::<f32>();
+                let (dark, light) = if sum(bg) < sum(fg) { (bg, fg) } else { (fg, bg) };
+                // What is written can be read on the background, so the knot
+                // can as well.
+                Palette {
+                    leather: [accent, icon::mix(accent, bg, 0.35)],
+                    spine: icon::mix(accent, dark, 0.55),
+                    panel: [icon::mix(bg, accent, 0.3), icon::mix(bg, accent, 0.12)],
+                    dark,
+                    knot: fg,
+                    metal: [icon::mix(light, dark, 0.15), icon::mix(light, dark, 0.45)],
+                    pages: light,
+                    lines: icon::mix(light, dark, 0.55),
+                    ribbon: c(self.ansi[1]),
+                    tabs: [2, 6, 3].map(|n| c(self.ansi[n])),
+                }
+            }
+            _ => icon::LEATHER,
+        }
+    }
+
     pub fn surface(&self) -> Color32 {
         c32(self.shared.surface())
     }
@@ -117,6 +174,18 @@ impl Theme {
     }
     pub fn muted(&self) -> Color32 {
         c32(if self.glass() { self.shared.quiet() } else { self.shared.muted() })
+    }
+    /// The colour of the caret. Gray is without the tint of the theme.
+    pub fn caret(&self) -> Color32 {
+        match self.caret.colour.as_str() {
+            "primary" => return self.accent,
+            "secondary" => return self.accent2,
+            "tertiary" => return self.accent3,
+            "custom" if let Some(c) = Rgb::typed(&self.caret.custom) => return c32(c),
+            _ => {}
+        }
+        let c = mix(self.bg, self.fg, 0.72);
+        Color32::from_gray((Rgb(c.r(), c.g(), c.b()).luma() * 255.0).round() as u8)
     }
     /// For what may be overlooked: counts and examples in empty fields.
     pub fn faint(&self) -> Color32 {
@@ -186,8 +255,12 @@ impl Theme {
     }
     /// The frame of a pop-up. `line` is its colour outside the glass look.
     pub fn popup_frame(&self, line: Stroke, radius: CornerRadius, margin: i8) -> Frame {
-        let (line, radius) = if self.glass() { (Stroke::new(1.0, self.border()), if radius == CornerRadius::ZERO { self.small_radius() } else { radius }) } else { (line, radius) };
+        let line = if self.glass() { Stroke::new(1.0, self.border()) } else { line };
         Frame::new().fill(self.popup()).stroke(line).corner_radius(radius).inner_margin(Margin::same(margin))
+    }
+    /// For what appears beside the code or the mouse: quieter than a dialog.
+    pub fn little_frame(&self, margin: i8) -> Frame {
+        self.popup_frame(Stroke::new(1.0, self.border()), self.small_radius(), margin)
     }
     /// Light on the edge of a glass pane, brightest at its top left corner.
     /// The one in use catches the accent colour.
@@ -197,6 +270,38 @@ impl Theme {
         let more = if active { 1.6 } else { 1.0 };
         let line = PathStroke::new_uv(1.0, move |b, at| layer((c, (master::Theme::edge_light((at.x - b.min.x).max(0.0) + (at.y - b.min.y).max(0.0)) * more).min(1.0))));
         p.add(Shape::closed_line(outline(r.shrink(0.5), self.shared.radius), line));
+    }
+    /// A tab without what is on it, from the look all programs share. Returns the
+    /// colour for its text. Draw the one in front last, then `tab_line`.
+    pub fn tab(&self, p: &egui::Painter, r: Rect, on: f32, over: f32) -> Color32 {
+        let look = self.shared.tab(on, over);
+        let r = Rect::from_min_max(r.min + vec2(0.5, 0.5 + look.drop), r.max - vec2(0.5, 0.5));
+        let (radius, foot) = (look.radius.min(r.width() / 2.0), look.foot);
+        let arc = |c: Pos2, size: f32, from: f32, to: f32| (0..=8).map(move |k| (from + (to - from) * k as f32 / 8.0).to_radians()).map(move |a| c + size * vec2(a.cos(), a.sin()));
+        let top: Vec<Pos2> = arc(r.left_top() + vec2(radius, radius), radius, 180.0, 270.0).chain(arc(r.right_top() + vec2(-radius, radius), radius, 270.0, 360.0)).collect();
+        // The colour only changes downwards, so a fan from one corner is exact.
+        let (above, below) = (egui::Rgba::from(layer(look.top)), egui::Rgba::from(layer(look.bottom)));
+        let mut m = egui::Mesh::default();
+        for q in [r.left_bottom()].iter().chain(&top).chain([&r.right_bottom()]) {
+            m.colored_vertex(*q, Color32::from(egui::lerp(above..=below, ((q.y - r.min.y) / r.height()).clamp(0.0, 1.0))));
+        }
+        (1..top.len() as u32 + 1).for_each(|k| m.add_triangle(0, k, k + 1));
+        p.add(m);
+        let left = arc(r.left_bottom() - vec2(foot, foot), foot, 90.0, 0.0);
+        let right = arc(r.right_bottom() + vec2(foot, -foot), foot, 180.0, 90.0);
+        p.add(Shape::line(left.chain(top).chain(right).collect(), Stroke::new(1.0, layer(look.edge))));
+
+        c32(look.text)
+    }
+    /// The line that tabs stand on, open under the one in front.
+    pub fn tab_line(&self, p: &egui::Painter, x: egui::Rangef, bottom: f32, front: Option<Rect>) {
+        let (line, foot) = (Stroke::new(1.0, layer(self.shared.tab_line())), self.shared.tab(1.0, 0.0).foot);
+        let (a, b) = front.map_or((x.max, x.max), |f| (f.min.x + 0.5 - foot, f.max.x - 0.5 + foot));
+        for (l, r) in [(x.min, a.min(x.max)), (b.max(x.min), x.max)] {
+            if r > l {
+                p.hline(l..=r, bottom - 0.5, line);
+            }
+        }
     }
     pub fn see_through(&self, c: Color32) -> Color32 {
         Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), (self.shared.opacity * 255.0) as u8)
@@ -209,7 +314,8 @@ impl Theme {
         v.window_fill = self.bg;
         v.extreme_bg_color = self.surface();
         v.faint_bg_color = self.surface();
-        v.window_stroke = Stroke::new(self.shared.border, self.accent);
+        // Around menus and tips.
+        v.window_stroke = Stroke::new(1.0, self.border());
         v.window_corner_radius = self.radius();
         v.menu_corner_radius = self.small_radius();
         v.window_shadow = egui::Shadow::NONE;
@@ -217,6 +323,8 @@ impl Theme {
         v.selection.bg_fill = self.selected();
         v.selection.stroke = Stroke::new(1.0, self.fg);
         v.hyperlink_color = self.accent;
+        v.text_cursor.stroke = Stroke::new(CARET, self.caret());
+        (v.text_cursor.blink, v.text_cursor.on_duration, v.text_cursor.off_duration) = (self.caret.blink, BLINK, BLINK);
         v.warn_fg_color = self.yellow();
         v.error_fg_color = self.red();
         v.weak_text_color = Some(self.faint());
@@ -238,7 +346,6 @@ impl Theme {
         if self.glass() {
             let field = layer(self.shared.field());
             v.window_fill = self.popup();
-            v.window_stroke = Stroke::new(1.0, self.border());
             v.extreme_bg_color = field;
             v.text_edit_bg_color = Some(field);
             v.faint_bg_color = field;
@@ -277,26 +384,81 @@ impl Theme {
     }
 }
 
+/// What Codex has of its own, instead of the look every app shares.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Own {
+    /// The name of a theme. Empty: the shared one.
+    pub theme: String,
+    /// One of `BACKGROUNDS`.
+    pub background: String,
+    pub opacity: Option<f32>,
+    pub caret: Caret,
+}
+
+pub const BACKGROUNDS: [(&str, &str); 5] = [("", "As the theme"), ("solid", "Solid"), ("soft", "Soft blur"), ("strong", "Strong blur"), ("glass", "Glass")];
+
+impl Own {
+    pub fn of(c: &crate::config::Config) -> Self {
+        Self { theme: c.theme.clone(), background: c.background.clone(), opacity: c.opacity, caret: c.caret.clone() }
+    }
+
+    fn read(&self, store: &Store) -> Option<master::Theme> {
+        if self.theme.is_empty() { store.current() } else { store.load(&self.theme) }
+    }
+
+    /// The theme with what is different here.
+    fn wear(&self, mut t: master::Theme) -> Theme {
+        let solid = self.background == "solid";
+        if let Some(b) = master::Blur::ALL.iter().find(|b| b.1 == self.background) {
+            t.blur = b.0;
+        } else if solid {
+            t.blur = master::Blur::None;
+        }
+        if let Some(o) = if solid { Some(1.0) } else { self.opacity } {
+            (t.opacity, t.window_opacity, t.unfocused_opacity) = (o, None, None);
+        }
+        Theme { caret: self.caret.clone(), ..t.into() }
+    }
+}
+
+/// Whether Sanctum was ever used here. It keeps its settings beside the themes.
+pub fn has_shell(store: &Store) -> bool {
+    !cfg!(windows) || store.current_file().ancestors().nth(2).is_some_and(|c| c.join("sanctum/config.json").is_file())
+}
+
 pub struct Live {
     pub theme: Theme,
-    live: master::Live,
+    own: Own,
+    store: Store,
+    /// As it is in the file.
+    read: master::Theme,
+    checked: Instant,
 }
 
 impl Live {
     pub const EVERY: Duration = master::Live::EVERY;
 
-    pub fn start(store: Store) -> Self {
-        let live = master::Live::start(store);
-        Self { theme: live.theme.clone().into(), live }
+    pub fn start(store: Store, own: Own) -> Self {
+        // One that is gone by now gives way to the shared one.
+        let read = own.read(&store).or_else(|| store.current()).unwrap_or_default();
+        Self { theme: own.wear(read.clone()), own, store, read, checked: Instant::now() }
     }
 
-    /// True when the look changed.
+    /// Takes another look on at once.
+    pub fn change(&mut self, own: Own) {
+        *self = Self::start(self.store.clone(), own);
+    }
+
+    /// True when the look changed. A file with a mistake in it changes nothing.
     pub fn poll(&mut self) -> bool {
-        let changed = self.live.poll();
-        if changed {
-            self.theme = self.live.theme.clone().into();
+        if self.checked.elapsed() < Self::EVERY {
+            return false;
         }
-        changed
+        self.checked = Instant::now();
+        let Some(t) = self.own.read(&self.store).filter(|t| *t != self.read) else { return false };
+        self.theme = self.own.wear(t.clone());
+        self.read = t;
+        true
     }
 }
 
@@ -323,6 +485,57 @@ mod tests {
             assert!(v.iter().zip(v.iter().cycle().skip(1)).all(|(a, b)| a.distance(*b) <= 24.01));
         }
         assert_eq!(outline(r, 0.0)[0], r.left_top());
+    }
+
+    #[test]
+    fn codex_can_look_different() {
+        let dir = std::env::temp_dir().join(format!("codex-look-{}", std::process::id()));
+        let store = Store::at(&dir);
+        store.seed().unwrap();
+        assert!(!has_shell(&store) || !cfg!(windows));
+        let shared = store.current().unwrap();
+        let own = |theme: &str, background: &str, opacity| Own { theme: theme.into(), background: background.into(), opacity, ..Own::default() };
+        let mut live = Live::start(store.clone(), Own::default());
+        assert_eq!(live.theme.shared, shared);
+        live.change(own("nord", "", None));
+        assert_eq!(live.theme.shared, store.load("nord").unwrap());
+        // The shared one doesn't matter then, and is left alone.
+        store.set("gruvbox").unwrap();
+        std::thread::sleep(Live::EVERY);
+        assert!(!live.poll() && live.theme.name == "nord");
+        live.change(own("", "glass", Some(0.9)));
+        assert_eq!((live.theme.name.as_str(), live.theme.glass(), live.theme.shared.window(), live.theme.shared.unfocused()), ("gruvbox", true, 0.9, 0.9));
+        store.set("nord").unwrap();
+        std::thread::sleep(Live::EVERY);
+        assert!(live.poll() && live.theme.name == "nord" && live.theme.glass());
+        live.change(own("gone", "solid", Some(0.3)));
+        assert!(live.theme.name == "nord" && !live.theme.shared.see_through());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_caret_has_the_colour_that_was_chosen() {
+        let look = |colour: &str, custom: &str| Own { caret: Caret { colour: colour.into(), custom: custom.into(), blink: false }, ..Own::default() }.wear(master::Theme::default());
+        let t = look("primary", "");
+        assert!(t.caret() == t.accent && !t.caret.blink);
+        assert_eq!((look("secondary", "").caret(), look("tertiary", "").caret()), (t.accent2, t.accent3));
+        assert_eq!(look("custom", "#102030").caret(), Color32::from_rgb(16, 32, 48));
+        // Until a colour is written to its end, it is gray.
+        assert_eq!(look("custom", "#10").caret(), look("gray", "").caret());
+    }
+
+    #[test]
+    fn the_caret_is_gray_and_can_be_seen() {
+        let s = std::env::temp_dir().join(format!("codex-caret-{}", std::process::id()));
+        let store = Store::at(&s);
+        store.seed().unwrap();
+        for name in store.list() {
+            let t = Theme::from(store.load(&name).unwrap());
+            let c = t.caret();
+            assert!(c.r() == c.g() && c.g() == c.b(), "{name}");
+            assert!(Rgb(c.r(), c.g(), c.b()).contrast(t.shared.bg) > 3.0, "{name}");
+        }
+        let _ = std::fs::remove_dir_all(s);
     }
 
     #[test]

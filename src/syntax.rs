@@ -28,7 +28,11 @@ pub enum Tok {
     Text,
     Keyword,
     Type,
+    /// Structs, enums and what is in enums, where they can be told apart.
+    Value,
     Func,
+    /// What belongs to an object, without being called.
+    Field,
     Macro,
     Str,
     Num,
@@ -45,11 +49,9 @@ impl Lang {
     pub fn of(path: &Path) -> Self {
         let name = path.file_name().unwrap_or_default().to_string_lossy().to_lowercase();
         match name.rsplit('.').next().unwrap_or("") {
-
-            "razor" | "cshtml" => Self::Razor,
-            "html" | "xml" | "csproj" | "props" | "targets" | "xaml" | "svg" | "slnx" => Self::Markup,
+            "html" | "xml" | "props" | "targets" | "xaml" | "svg" => Self::Markup,
             "css" | "scss" => Self::Css,
-            "json" | "uproject" | "uplugin" | "js" | "ts" | "qml" => Self::Json,
+            "json" | "js" | "ts" | "qml" => Self::Json,
             "ini" | "toml" | "yml" | "yaml" | "editorconfig" | "gitignore" | "dvignore" => Self::Ini,
             "sql" => Self::Sql,
             "ps1" | "sh" | "py" | "bat" => Self::Script,
@@ -109,11 +111,79 @@ impl Lang {
     }
 }
 
-pub fn color(t: &Theme, tok: Tok) -> Color32 {
+impl Tok {
+    /// What a language server calls the kinds of names. The rest is None, as
+    /// it can be seen without one.
+    pub fn named(kind: &str) -> Option<Self> {
+        Some(match kind {
+            "variable" | "parameter" => Self::Text,
+            "property" | "field" | "static" | "const" | "constant" | "event" => Self::Field,
+            "class" | "interface" | "type" | "typeParameter" | "typeAlias" | "namespace" | "concept" => Self::Type,
+            "struct" | "enum" | "enumMember" | "union" | "delegate" => Self::Value,
+            "function" | "method" => Self::Func,
+            "macro" => Self::Macro,
+            _ => return None,
+        })
+    }
+
+    /// A guess that a server can correct.
+    pub fn is_name(self) -> bool {
+        matches!(self, Self::Text | Self::Type | Self::Value | Self::Func | Self::Field | Self::Macro)
+    }
+}
+
+/// Whose colours code has.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Palette {
+    #[default]
+    Theme,
+    Rider,
+    VisualStudio,
+}
+
+pub const PALETTES: [(&str, &str); 3] = [("theme", "As the theme"), ("rider", "Rider"), ("visual studio", "Visual Studio")];
+
+impl Palette {
+    pub fn by_name(name: &str) -> Option<Self> {
+        PALETTES.iter().position(|p| p.0 == name).map(|i| [Self::Theme, Self::Rider, Self::VisualStudio][i])
+    }
+    pub fn name(self) -> &'static str {
+        PALETTES[self as usize].0
+    }
+
+    pub fn color(self, t: &Theme, tok: Tok) -> Color32 {
+        // Text and signs, keywords, types, values, functions, fields, macros,
+        // strings, numbers and comments.
+        let all: [u32; 10] = match (self, t.is_light()) {
+            (Self::Theme, _) => return color(t, tok),
+            (Self::Rider, false) => [0xbdbdbd, 0x6c95eb, 0xc191ff, 0xe1bfff, 0x39cc9b, 0x66c3cc, 0x6c95eb, 0xc9a26d, 0xed94c0, 0x85c46c],
+            (Self::Rider, true) => [0x383838, 0x0f54d6, 0x6b2fba, 0x300073, 0x00855f, 0x0093a1, 0x0f54d6, 0x8c6c41, 0xab2f6b, 0x248700],
+            (Self::VisualStudio, false) => [0xdcdcdc, 0x569cd6, 0x4ec9b0, 0x4ec9b0, 0xdcdca9, 0xdcdcdc, 0xbeb7ff, 0xd69d85, 0xb5cea8, 0x57a64a],
+            (Self::VisualStudio, true) => [0x000000, 0x0000ff, 0x2b91af, 0x2b91af, 0x74531f, 0x000000, 0x8a1bff, 0xa31515, 0x098658, 0x008000],
+        };
+        let c = all[match tok {
+            Tok::Text | Tok::Punct => 0,
+            Tok::Keyword => 1,
+            Tok::Type => 2,
+            Tok::Value => 3,
+            Tok::Func => 4,
+            Tok::Field => 5,
+            Tok::Macro => 6,
+            Tok::Str => 7,
+            Tok::Num => 8,
+            Tok::Comment => 9,
+            Tok::Added | Tok::Removed | Tok::Hunk => return color(t, tok),
+        }];
+        let [_, r, g, b] = c.to_be_bytes();
+        Color32::from_rgb(r, g, b)
+    }
+}
+
+fn color(t: &Theme, tok: Tok) -> Color32 {
     match tok {
-        Tok::Text => t.fg,
+        Tok::Text | Tok::Field => t.fg,
         Tok::Keyword => t.ansi[5],
-        Tok::Type => t.ansi[3],
+        Tok::Type | Tok::Value => t.ansi[3],
         Tok::Func => t.ansi[4],
         Tok::Macro | Tok::Hunk => t.ansi[6],
         Tok::Str | Tok::Added => t.ansi[2],
@@ -267,6 +337,13 @@ fn rust_end(s: &str, from: usize, st: State) -> Option<usize> {
         i += if b[i] == b'\\' { 2 } else { 1 };
     }
     (i < b.len()).then_some(i + 1)
+}
+
+/// Whether text in JSON is the name of something, by what is around it. In
+/// `a ? "b" : "c"` it isn't.
+fn is_key(before: &str, after: &str) -> bool {
+    let before = before.trim_end();
+    after.trim_start().starts_with(':') && (before.is_empty() || before.ends_with(['{', ',']) || before.ends_with("*/"))
 }
 
 pub fn scan(lang: Lang, state: State, s: &str) -> (Spans, State) {
@@ -426,7 +503,7 @@ pub fn scan(lang: Lang, state: State, s: &str) -> (Spans, State) {
             while !s.is_char_boundary(j) {
                 j += 1;
             }
-            push(i..j, Tok::Str);
+            push(i..j, if lang == Lang::Json && is_key(&s[..i], &s[j..]) { Tok::Func } else { Tok::Str });
             i = j;
             continue;
         }
@@ -446,14 +523,24 @@ pub fn scan(lang: Lang, state: State, s: &str) -> (Spans, State) {
             let after = rest[len..].trim_start();
             let key = if lang == Lang::Sql { w.to_lowercase() } else { w.into() };
             let caps = len > 2 && !w.chars().any(|c| c.is_lowercase()) && w.chars().any(|c| c.is_alphabetic());
+            let member = matches!(lang, Lang::Cpp | Lang::Rust) && ((s[..i].ends_with('.') && !s[..i].ends_with("..")) || (lang == Lang::Cpp && s[..i].ends_with("->")));
+            // Unreal's FVector is a struct and its EHealth an enum.
+            let mut two = w.chars();
+            let value = lang == Lang::Cpp && matches!(two.next(), Some('F' | 'E')) && two.next().is_some_and(char::is_uppercase) && w.chars().any(char::is_lowercase);
             let tok = if lang.keywords().contains(&format!(" {key} ")) {
                 Tok::Keyword
+            } else if member && !after.starts_with('(') {
+                Tok::Field
             } else if caps && matches!(lang, Lang::Cpp | Lang::Rust) {
                 Tok::Macro
             } else if after.starts_with('(') || (lang == Lang::Rust && after.starts_with('!')) {
                 Tok::Func
             } else if matches!(lang, Lang::Ini | Lang::Css) && (after.starts_with('=') || after.starts_with(':')) {
                 Tok::Func
+            } else if lang == Lang::Cpp && after.starts_with("->") {
+                Tok::Text
+            } else if value {
+                Tok::Value
             } else if c.is_uppercase() && !matches!(lang, Lang::Ini | Lang::Sql | Lang::Script) {
                 Tok::Type
             } else {
@@ -493,6 +580,41 @@ mod tests {
         assert_eq!(tok(Lang::Cpp, s, "nullptr"), Tok::Keyword);
         assert_eq!(tok(Lang::Cpp, s, "// hi"), Tok::Comment);
         assert_eq!(tok(Lang::Cpp, "#include \"A.h\"", "#inc"), Tok::Macro);
+        let s = "Owner->Health = Run(FVector::Zero(), EMode::Fast, x.Size, Owner->Stop());";
+        for (word, want) in [("Health", Tok::Field), ("Size", Tok::Field), ("Stop", Tok::Func), ("Owner", Tok::Text), ("FVector", Tok::Value), ("EMode", Tok::Value), ("Run", Tok::Func)] {
+            assert_eq!(tok(Lang::Cpp, s, word), want, "{word}");
+        }
+    }
+
+    #[test]
+    fn json_keys() {
+        let s = r#"{ "Name": "Tools", "a:b" : ["x", "y"], "last": true }"#;
+        for (word, want) in [("Name", Tok::Func), ("Tools", Tok::Str), ("a:b", Tok::Func), ("x", Tok::Str), ("y", Tok::Str), ("last", Tok::Func), ("true", Tok::Keyword)] {
+            assert_eq!(tok(Lang::Json, s, word), want, "{word}");
+        }
+        assert_eq!(tok(Lang::Json, "    \"FileVersion\": 3,", "File"), Tok::Func);
+        assert_eq!(tok(Lang::Json, "x = a ? \"b\" : \"c\"", "b"), Tok::Str);
+        assert_eq!(tok(Lang::Json, "case \"b\": f()", "b\""), Tok::Str);
+    }
+
+    #[test]
+    fn every_palette_can_be_read() {
+        let dir = std::env::temp_dir().join(format!("codex-palettes-{}", std::process::id()));
+        let store = crate::theme::Store::at(&dir);
+        store.seed().unwrap();
+        for (name, _) in PALETTES {
+            let p = Palette::by_name(name).unwrap();
+            assert_eq!(p.name(), name);
+            for theme in store.list().iter().filter(|_| p != Palette::Theme) {
+                let t = Theme::from(store.load(theme).unwrap());
+                for tok in [Tok::Text, Tok::Keyword, Tok::Type, Tok::Value, Tok::Func, Tok::Field, Tok::Macro, Tok::Str, Tok::Num, Tok::Comment] {
+                    let c = p.color(&t, tok);
+                    let n = master::Rgb(c.r(), c.g(), c.b()).contrast(t.shared.bg);
+                    assert!(n > 2.4, "{name} on {theme}: {tok:?} {n}");
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
