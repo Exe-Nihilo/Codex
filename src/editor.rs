@@ -202,7 +202,12 @@ pub fn show(ui: &mut Ui, doc: &mut Doc, theme: &Theme, font: &FontId, marks: &[R
     let lines = doc.rope.len_lines();
     let gutter = if !view_.numbers { cw * if doc.gutter.on { 3.0 } else { 1.5 } } else { (lines.to_string().len().max(3) as f32 + 3.0) * cw };
 
-    ScrollArea::both().id_salt(("scroll", doc.id)).auto_shrink(false).show_viewport(ui, |ui, view| {
+    // Room at both ends of the bars, if they have some beside them.
+    let s = ui.spacing().scroll;
+    let mut bars = ui.available_rect_before_wrap();
+    bars.min.x += s.bar_outer_margin;
+    bars.max -= vec2(s.floating_allocated_width, s.floating_allocated_width);
+    ScrollArea::both().id_salt(("scroll", doc.id)).auto_shrink(false).scroll_bar_rect(bars).show_viewport(ui, |ui, view| {
         let size = vec2((gutter + ((doc.widest + if view_.tab > 4 { 40 } else { 0 }).min(MAX_LINE) + 8) as f32 * cw).max(view.width()), (lines as f32 * row + view.height() * 0.5).max(view.height()));
         let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
         let clip = ui.clip_rect();
@@ -259,9 +264,6 @@ pub fn show(ui: &mut Ui, doc: &mut Doc, theme: &Theme, font: &FontId, marks: &[R
 
         // Painting, back to front
         let painter = ui.painter_at(clip);
-        if !theme.glass() {
-            painter.rect_filled(clip, 0.0, theme.bg);
-        }
         let caret_line = doc.line_of(doc.cursor);
         let row_rect = |l: usize| Rect::from_min_size(pos2(clip.min.x, rect.min.y + l as f32 * row), vec2(clip.width(), row));
         if out.focused && view_.current_line {

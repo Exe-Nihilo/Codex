@@ -1224,7 +1224,19 @@ impl App {
         let Some(d) = self.docs.iter_mut().find(|d| Some(d.id) == self.active) else { return };
         d.gutter = gutter;
         let before = d.version;
-        let out = editor::show(ui, d, t, &font, &marks, focus, view);
+        // The code goes to the edges of the tile. On glass the current line is
+        // a rounded patch, which needs the space around it.
+        let room = ui.available_rect_before_wrap();
+        // The scroll bars keep off the edges, and as far from the bottom as before.
+        const BARS: f32 = 5.0;
+        let (side, bars) = if t.glass() { (0.0, 0.0) } else { (tile_margin(t) as f32, BARS) };
+        let wide = room.expand2(vec2(side, 0.0)).with_max_y(room.max.y + bars);
+        let mut code = ui.new_child(egui::UiBuilder::new().max_rect(wide));
+        let s = &mut code.spacing_mut().scroll;
+        s.bar_outer_margin = bars;
+        s.floating_allocated_width += bars;
+        let out = editor::show(&mut code, d, t, &font, &marks, focus, view);
+        ui.advance_cursor_after_rect(room);
         self.marks.1 = marks;
         if d.version != before {
             self.last_edit = Instant::now();
@@ -1564,12 +1576,21 @@ pub fn choice_button(ui: &mut Ui, t: &Theme, text: &str, risky: bool) -> bool {
 }
 
 
+/// Between the edge of a tile and what is in it. Rounder tiles need more.
+fn tile_margin(t: &Theme) -> i8 {
+    6 + (t.shared.radius * 0.3) as i8
+}
+
 /// A tile with a gap around it. The one in use shows it on its edge.
 fn tile(ui: &mut Ui, t: &Theme, active: bool, add: impl FnOnce(&mut Ui)) {
-    let round = (t.shared.radius * 0.3) as i8;
+    tile_of(ui, t, t.see_through(t.bg), active, add);
+}
+
+/// A tile with its own colour. Glass keeps the one all its tiles have.
+fn tile_of(ui: &mut Ui, t: &Theme, fill: Color32, active: bool, add: impl FnOnce(&mut Ui)) {
     let gap = (t.shared.gap * 0.5) as i8;
-    let (fill, line) = if t.glass() { (t.bg.gamma_multiply(t.shared.pane()), Stroke::NONE) } else { (t.see_through(t.bg), Stroke::new(t.shared.border, if active { t.accent } else { t.border() })) };
-    let r = Frame::new().fill(fill).corner_radius(t.radius()).stroke(line).inner_margin(Margin::same(6 + round)).outer_margin(Margin::same(gap)).show(ui, add);
+    let (fill, line) = if t.glass() { (t.bg.gamma_multiply(t.shared.pane()), Stroke::NONE) } else { (fill, Stroke::new(t.shared.border, if active { t.accent } else { t.border() })) };
+    let r = Frame::new().fill(fill).corner_radius(t.radius()).stroke(line).inner_margin(Margin::same(tile_margin(t))).outer_margin(Margin::same(gap)).show(ui, add);
     if t.glass() {
         t.light(ui.painter(), r.response.rect.shrink(gap as f32), active);
     }
@@ -1669,7 +1690,8 @@ impl eframe::App for App {
             });
         }
         egui::CentralPanel::default().frame(clear).show(ui, |ui| {
-            tile(ui, &t, !self.term_focused, |ui| self.editor(ui, &t));
+            // Solid, so that code stands out from the panels around it.
+            tile_of(ui, &t, t.bg, !self.term_focused, |ui| self.editor(ui, &t));
         });
     }
 
